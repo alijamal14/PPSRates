@@ -361,3 +361,8 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Local production secrets and publish output
+appsettings.Production.json
+publish/
+graphify-out/

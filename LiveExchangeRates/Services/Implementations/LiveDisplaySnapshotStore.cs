@@ -1,0 +1,293 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using LiveExchangeRates.Models.Configuration;
+using LiveExchangeRates.Models.Display;
+using LiveExchangeRates.Repositories.Interfaces;
+using LiveExchangeRates.Services.Interfaces;
+using Microsoft.Extensions.Options;
+
+namespace LiveExchangeRates.Services.Implementations;
+
+/// <summary>
+/// Singleton in-memory snapshot cache with single-flight SQL refresh (SemaphoreSlim) so concurrent
+/// viewers never stampede SQL Server and stale errors never overwrite the last verified timestamp.
+/// </summary>
+public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly LiveDisplayOptions _options;
+    private readonly ILogger<LiveDisplaySnapshotStore> _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly SemaphoreSlim _refreshLock = new(1, 1);
+
+    private volatile LiveDisplaySnapshot? _current;
+    private volatile string? _lastError;
+
+    public LiveDisplaySnapshotStore(
+        IServiceScopeFactory scopeFactory,
+        IOptions<LiveDisplayOptions> options,
+        ILogger<LiveDisplaySnapshotStore> logger,
+        TimeProvider? timeProvider = null)
+    {
+        _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
+        _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    public string? LastError => _lastError;
+
+    public LiveDisplaySnapshot? PeekSnapshot() => _current;
+
+    public async Task<LiveDisplaySnapshot?> GetSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        var existing = _current;
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        // Cold-start single-flight populate: do not let one caller's abort cancel a shared refresh.
+        return await RefreshAsync(CancellationToken.None);
+    }
+
+    public async Task<LiveDisplaySnapshot?> RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        await _refreshLock.WaitAsync(cancellationToken);
+        try
+        {
+            var timeoutSeconds = Math.Clamp(_options.RefreshTimeoutSeconds, 1, 30);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var repository = scope.ServiceProvider.GetRequiredService<ILiveRatesRepository>();
+
+            var rawRows = await repository.GetLiveRatesAsync(parameters: null, timeoutCts.Token);
+            var items = ParseDisplayRates(rawRows);
+            if (items.Count == 0)
+            {
+                _lastError = "Stored procedure returned zero rate rows.";
+                _logger.LogWarning("GetLiveRates returned zero displayable rows; preserving previous snapshot.");
+                return _current;
+            }
+
+            var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+            var ratesJson = JsonSerializer.SerializeToUtf8Bytes(items, JsonOptions);
+            var payloadHash = Convert.ToHexStringLower(SHA256.HashData(ratesJson))[..16];
+
+            var previous = _current;
+            var dataChangedAtUtc = previous is not null && previous.PayloadHash == payloadHash
+                ? previous.DataChangedAtUtc
+                : nowUtc;
+
+            var envelope = new DisplayRatesEnvelope(
+                Success: true,
+                Stale: false,
+                FetchedAtUtc: nowUtc,
+                DataChangedAtUtc: dataChangedAtUtc,
+                RefreshIntervalSeconds: Math.Max(1, _options.RefreshIntervalSeconds),
+                MaxStaleSeconds: Math.Max(5, _options.HardExpireAfterSeconds),
+                Rates: items);
+
+            var envelopeBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions);
+            // Include fetchedAt second bucket or payload hash in ETag?
+            // Keep ETag tied to payloadHash + 15s heartbeat window or pure payloadHash:
+            // Pure payloadHash lets 304 Not Modified save bandwidth while HTTP Date + X-Snapshot-Age-Seconds prove liveness!
+            var etag = $"\"{payloadHash}\"";
+
+            var next = new LiveDisplaySnapshot(
+                Envelope: envelope,
+                JsonBytes: envelopeBytes,
+                ETag: etag,
+                PayloadHash: payloadHash,
+                FetchedAtUtc: nowUtc,
+                DataChangedAtUtc: dataChangedAtUtc,
+                LastError: null);
+
+            _current = next;
+            _lastError = null;
+            return next;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            _logger.LogError(ex, "Background refresh of GetLiveRates failed; previous FetchedAtUtc preserved.");
+            return _current;
+        }
+        finally
+        {
+            _refreshLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Parses either the single-row JSON payload (<c>JsonLiveRates</c>) or multi-row tabular output
+    /// into a strictly allowlisted <see cref="DisplayRateItem"/> list (excluding internal fields like COMMISSION).
+    /// </summary>
+    public static IReadOnlyList<DisplayRateItem> ParseDisplayRates(
+        IReadOnlyList<IReadOnlyDictionary<string, object?>> rawRows)
+    {
+        if (rawRows.Count == 0)
+        {
+            return [];
+        }
+
+        // Case 1: GetLiveRates returns a single row with a JSON string column (e.g. JsonLiveRates).
+        if (rawRows.Count == 1 && rawRows[0].Count == 1)
+        {
+            var onlyValue = rawRows[0].Values.FirstOrDefault()?.ToString();
+            if (!string.IsNullOrWhiteSpace(onlyValue) && onlyValue.TrimStart().StartsWith('['))
+            {
+                return ParseJsonArray(onlyValue);
+            }
+        }
+
+        foreach (var row in rawRows)
+        {
+            foreach (var (key, value) in row)
+            {
+                if (key.Contains("Json", StringComparison.OrdinalIgnoreCase) &&
+                    value is string s &&
+                    s.TrimStart().StartsWith('['))
+                {
+                    return ParseJsonArray(s);
+                }
+            }
+        }
+
+        // Case 2: Fallback if SP ever returns tabular rows directly.
+        var list = new List<DisplayRateItem>(rawRows.Count);
+        foreach (var row in rawRows)
+        {
+            var symbol = GetString(row, "SYMBOL", "Currency", "Code")?.Trim();
+            if (string.IsNullOrWhiteSpace(symbol)) continue;
+
+            var bid = GetDecimal(row, "BID", "Buy", "BuyRate");
+            var ask = GetDecimal(row, "ASK", "Sell", "SellRate");
+            var high = GetDecimal(row, "HIGH");
+            var low = GetDecimal(row, "LOW");
+            var open = GetDecimal(row, "OPEN");
+
+            list.Add(BuildItem(symbol, bid, ask, high, low, open));
+        }
+
+        return list;
+    }
+
+    private static IReadOnlyList<DisplayRateItem> ParseJsonArray(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var list = new List<DisplayRateItem>(doc.RootElement.GetArrayLength());
+        foreach (var el in doc.RootElement.EnumerateArray())
+        {
+            if (el.ValueKind != JsonValueKind.Object) continue;
+
+            var symbol = ReadJsonString(el, "SYMBOL")?.Trim();
+            if (string.IsNullOrWhiteSpace(symbol)) continue;
+
+            var bid = ReadJsonDecimal(el, "BID");
+            var ask = ReadJsonDecimal(el, "ASK");
+            var high = ReadJsonDecimal(el, "HIGH");
+            var low = ReadJsonDecimal(el, "LOW");
+            var open = ReadJsonDecimal(el, "OPEN");
+
+            list.Add(BuildItem(symbol, bid, ask, high, low, open));
+        }
+
+        return list;
+    }
+
+    private static DisplayRateItem BuildItem(string symbol, decimal bid, decimal ask, decimal high, decimal low, decimal open)
+    {
+        decimal? change = null;
+        decimal? changePct = null;
+        var reference = bid > 0 ? bid : ask;
+        if (open > 0 && reference > 0)
+        {
+            change = Math.Round(reference - open, 6);
+            changePct = Math.Round((reference - open) / open * 100m, 4);
+        }
+
+        return new DisplayRateItem(
+            Symbol: symbol.ToUpperInvariant(),
+            Bid: bid,
+            Ask: ask,
+            High: high,
+            Low: low,
+            Open: open,
+            Change: change,
+            ChangePct: changePct);
+    }
+
+    private static string? ReadJsonString(JsonElement el, string name)
+    {
+        foreach (var prop in el.EnumerateObject())
+        {
+            if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                return prop.Value.ValueKind == JsonValueKind.String
+                    ? prop.Value.GetString()
+                    : prop.Value.ToString();
+            }
+        }
+        return null;
+    }
+
+    private static decimal ReadJsonDecimal(JsonElement el, string name)
+    {
+        foreach (var prop in el.EnumerateObject())
+        {
+            if (!prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDecimal(out var num))
+            {
+                return num;
+            }
+            if (prop.Value.ValueKind == JsonValueKind.String &&
+                decimal.TryParse(prop.Value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+            {
+                return parsed;
+            }
+        }
+        return 0m;
+    }
+
+    private static string? GetString(IReadOnlyDictionary<string, object?> row, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (row.TryGetValue(k, out var val) && val is not null)
+            {
+                return Convert.ToString(val, CultureInfo.InvariantCulture);
+            }
+        }
+        return null;
+    }
+
+    private static decimal GetDecimal(IReadOnlyDictionary<string, object?> row, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!row.TryGetValue(k, out var val) || val is null) continue;
+            if (val is decimal d) return d;
+            if (decimal.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+            {
+                return parsed;
+            }
+        }
+        return 0m;
+    }
+}

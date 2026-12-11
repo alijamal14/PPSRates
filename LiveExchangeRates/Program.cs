@@ -1,15 +1,59 @@
+using System.Net;
+using System.Threading.RateLimiting;
 using LiveExchangeRates.Middleware;
 using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Repositories.Implementations;
 using LiveExchangeRates.Repositories.Interfaces;
 using LiveExchangeRates.Services.Implementations;
 using LiveExchangeRates.Services.Interfaces;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Configuration
 builder.Services.Configure<LiveRatesDatabaseOptions>(
     builder.Configuration.GetSection(LiveRatesDatabaseOptions.SectionName));
+builder.Services.Configure<LiveDisplayOptions>(
+    builder.Configuration.GetSection(LiveDisplayOptions.SectionName));
+
+var displayOptions = builder.Configuration
+    .GetSection(LiveDisplayOptions.SectionName)
+    .Get<LiveDisplayOptions>() ?? new LiveDisplayOptions();
+
+// Reverse proxy / Cloudflare Tunnel forwarded headers (trust loopback only)
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+    options.KnownProxies.Add(IPAddress.Loopback);
+    options.KnownProxies.Add(IPAddress.IPv6Loopback);
+});
+
+// Rate limiting (keyed on CF-Connecting-IP when behind Cloudflare, else RemoteIpAddress)
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("LiveDisplayPolicy", context =>
+    {
+        var ip = context.Request.Headers["CF-Connecting-IP"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(ip))
+        {
+            ip = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        }
+
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: ip,
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = Math.Max(30, displayOptions.RateLimitPerMinute),
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+});
 
 // Presentation layer (MVC Controllers + OpenAPI)
 builder.Services.AddControllers();
@@ -19,12 +63,53 @@ builder.Services.AddOpenApi();
 builder.Services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 builder.Services.AddScoped<ILiveRatesRepository, SqlLiveRatesRepository>();
 
-// Business logic layer (Services)
+// Business logic layer (Services + Singleton Display Snapshot Poller)
 builder.Services.AddScoped<ILiveRatesService, LiveRatesService>();
+builder.Services.AddSingleton<ILiveDisplaySnapshotStore, LiveDisplaySnapshotStore>();
+builder.Services.AddHostedService<LiveDisplayRefreshService>();
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+
+// Static single-origin CORS before exception handling and rate limiting so 429/502/503/OPTIONS
+// always carry Access-Control-Allow-Origin without emitting Vary: Origin (prevents CF Free cache poisoning).
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api/v1/LiveRates/display", StringComparison.OrdinalIgnoreCase))
+    {
+        var allowedOrigin = displayOptions.AllowedOrigin;
+        if (app.Environment.IsDevelopment())
+        {
+            var reqOrigin = context.Request.Headers.Origin.ToString();
+            if (!string.IsNullOrWhiteSpace(reqOrigin) &&
+                (reqOrigin.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase) ||
+                 reqOrigin.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase)))
+            {
+                allowedOrigin = reqOrigin;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(allowedOrigin))
+        {
+            context.Response.Headers.AccessControlAllowOrigin = allowedOrigin;
+            context.Response.Headers.AccessControlAllowMethods = "GET, HEAD, OPTIONS";
+            context.Response.Headers.AccessControlExposeHeaders = "X-Snapshot-Age-Seconds, X-Fetched-At-Utc, Date, ETag";
+            context.Response.Headers.AccessControlMaxAge = "7200";
+        }
+
+        if (HttpMethods.IsOptions(context.Request.Method))
+        {
+            context.Response.StatusCode = StatusCodes.Status204NoContent;
+            return;
+        }
+    }
+
+    await next();
+});
+
 app.UseMiddleware<ExceptionHandlingMiddleware>();
+app.UseRateLimiter();
 
 if (app.Environment.IsDevelopment())
 {
@@ -34,7 +119,7 @@ if (app.Environment.IsDevelopment())
         options.SwaggerEndpoint("/openapi/v1.json", "LiveExchangeRates API v1");
     });
 }
-else
+else if (!displayOptions.DisableHttpsRedirection)
 {
     app.UseHttpsRedirection();
 }
@@ -42,6 +127,33 @@ else
 app.UseAuthorization();
 
 app.MapControllers();
+
+app.MapGet("/health", (ILiveDisplaySnapshotStore store) =>
+{
+    var snapshot = store.PeekSnapshot();
+    var nowUtc = DateTime.UtcNow;
+    if (snapshot is null)
+    {
+        return Results.Json(
+            new { status = "initializing", lastError = store.LastError, serverTimeUtc = nowUtc },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    var ageSeconds = Math.Max(0, (nowUtc - snapshot.FetchedAtUtc).TotalSeconds);
+    var healthy = ageSeconds <= Math.Max(5, displayOptions.HardExpireAfterSeconds) && snapshot.Envelope.Rates.Count > 0;
+    return Results.Json(
+        new
+        {
+            status = healthy ? "healthy" : "degraded",
+            fetchedAtUtc = snapshot.FetchedAtUtc,
+            dataChangedAtUtc = snapshot.DataChangedAtUtc,
+            ageSeconds = Math.Round(ageSeconds, 1),
+            rateCount = snapshot.Envelope.Rates.Count,
+            lastError = store.LastError,
+            serverTimeUtc = nowUtc
+        },
+        statusCode: healthy ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
+});
 
 app.Run();
 
