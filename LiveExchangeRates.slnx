@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="LiveExchangeRates.Tests/LiveExchangeRates.Tests.csproj" />
+  <Project Path="LiveExchangeRates/LiveExchangeRates.csproj" />
+</Solution>

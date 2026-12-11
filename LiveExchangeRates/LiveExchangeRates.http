@@ -1,0 +1,7 @@
+@LiveExchangeRates_HostAddress = http://localhost:5193
+
+### Get live rates from DBRatesLiveApi (GetLiveRates stored procedure)
+GET {{LiveExchangeRates_HostAddress}}/api/v1/liverates
+Accept: application/json
+
+###
