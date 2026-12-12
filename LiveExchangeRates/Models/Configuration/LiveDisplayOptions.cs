@@ -30,4 +30,13 @@ public sealed class LiveDisplayOptions
 
     /// <summary>Per-IP fixed-window request cap per minute (generous for branch NATs with multiple TVs).</summary>
     public int RateLimitPerMinute { get; set; } = 300;
+
+    /// <summary>Maximum concurrent SSE display stream subscribers before excess clients fall back to CDN-cached HTTP GET.</summary>
+    public int MaxStreamSubscribers { get; set; } = 600;
+
+    /// <summary>Interval (seconds) for tiny liveness heartbeat frames on idle SSE streams (stays below HardExpireAfterSeconds &amp; tunnel idle timeout).</summary>
+    public int StreamHeartbeatSeconds { get; set; } = 8;
+
+    /// <summary>Shared secret required in X-Config-Notify-Key for POST /api/v1/LiveRates/display/config-ping (empty disables endpoint).</summary>
+    public string ConfigNotifyKey { get; set; } = string.Empty;
 }

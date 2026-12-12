@@ -22,6 +22,7 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
     private readonly LiveDisplayOptions _options;
     private readonly ILogger<LiveDisplaySnapshotStore> _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly ILiveDisplayStreamHub? _streamHub;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
 
     private volatile LiveDisplaySnapshot? _current;
@@ -31,12 +32,14 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
         IServiceScopeFactory scopeFactory,
         IOptions<LiveDisplayOptions> options,
         ILogger<LiveDisplaySnapshotStore> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ILiveDisplayStreamHub? streamHub = null)
     {
         _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _streamHub = streamHub;
     }
 
     public string? LastError => _lastError;
@@ -81,7 +84,8 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
             var payloadHash = Convert.ToHexStringLower(SHA256.HashData(ratesJson))[..16];
 
             var previous = _current;
-            var dataChangedAtUtc = previous is not null && previous.PayloadHash == payloadHash
+            var changed = previous is null || previous.PayloadHash != payloadHash;
+            var dataChangedAtUtc = !changed && previous is not null
                 ? previous.DataChangedAtUtc
                 : nowUtc;
 
@@ -111,6 +115,10 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 
             _current = next;
             _lastError = null;
+            if (changed)
+            {
+                _streamHub?.BroadcastRates(next);
+            }
             return next;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

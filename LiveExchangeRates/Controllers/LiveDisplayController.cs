@@ -1,7 +1,11 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Models.Display;
+using LiveExchangeRates.Services.Implementations;
 using LiveExchangeRates.Services.Interfaces;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
@@ -25,17 +29,20 @@ public sealed class LiveDisplayController : ControllerBase
     private readonly LiveDisplayOptions _options;
     private readonly IHostEnvironment _environment;
     private readonly TimeProvider _timeProvider;
+    private readonly ILiveDisplayStreamHub? _streamHub;
 
     public LiveDisplayController(
         ILiveDisplaySnapshotStore snapshotStore,
         IOptions<LiveDisplayOptions> options,
         IHostEnvironment environment,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ILiveDisplayStreamHub? streamHub = null)
     {
         _snapshotStore = snapshotStore ?? throw new ArgumentNullException(nameof(snapshotStore));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _environment = environment ?? throw new ArgumentNullException(nameof(environment));
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _streamHub = streamHub;
     }
 
     [HttpGet]
@@ -91,6 +98,135 @@ public sealed class LiveDisplayController : ControllerBase
         }
 
         return File(snapshot.JsonBytes, "application/json; charset=utf-8");
+    }
+
+    /// <summary>
+    /// Real-time Server-Sent Events (SSE) push stream for branch TVs &amp; desktop PWAs.
+    /// Sends initial rates immediately, pushes rate JSON only when prices actually move, emits an 8s
+    /// tiny liveness heartbeat on flat markets, and broadcasts instant CRM config-change notifications.
+    /// Excess clients above MaxStreamSubscribers receive 503 with X-Fallback: http-poll.
+    /// </summary>
+    [HttpGet("stream")]
+    [DisableRateLimiting]
+    public async Task StreamDisplayRates(CancellationToken cancellationToken)
+    {
+        ApplyStaticCorsHeader();
+
+        if (_streamHub is null || !_streamHub.TrySubscribe(out var subscriberId, out var reader))
+        {
+            Response.Headers.CacheControl = "no-store";
+            Response.Headers["X-Fallback"] = "http-poll";
+            Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await Response.WriteAsJsonAsync(new
+            {
+                success = false,
+                fallback = "http-poll",
+                message = "Stream capacity reached; falling back to CDN-cached HTTP display feed."
+            }, JsonOptions, cancellationToken);
+            return;
+        }
+
+        try
+        {
+            // Disable IIS / proxy buffering so every SSE frame flushes immediately through cloudflared.
+            HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            Response.StatusCode = StatusCodes.Status200OK;
+            Response.ContentType = "text/event-stream; charset=utf-8";
+            Response.Headers.CacheControl = "no-cache, no-store, no-transform";
+            Response.Headers["X-Accel-Buffering"] = "no";
+
+            await Response.WriteAsync("retry: 4000\n\n", cancellationToken);
+
+            var snapshot = await _snapshotStore.GetSnapshotAsync(cancellationToken);
+            var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+            var hardExpire = Math.Max(5, _options.HardExpireAfterSeconds);
+
+            if (snapshot is null || snapshot.Envelope.Rates.Count == 0)
+            {
+                var pausedJson = JsonSerializer.Serialize(new
+                {
+                    fetchedAtUtc = (DateTime?)null,
+                    dataChangedAtUtc = (DateTime?)null,
+                    serverTimeUtc = nowUtc,
+                    message = "Live rates feed is initializing or unavailable."
+                }, JsonOptions);
+                await Response.WriteAsync(LiveDisplayStreamHub.FormatEvent("paused", pausedJson), cancellationToken);
+            }
+            else if ((nowUtc - snapshot.FetchedAtUtc).TotalSeconds > hardExpire)
+            {
+                var pausedJson = JsonSerializer.Serialize(new
+                {
+                    fetchedAtUtc = snapshot.FetchedAtUtc,
+                    dataChangedAtUtc = snapshot.DataChangedAtUtc,
+                    serverTimeUtc = nowUtc,
+                    message = "Live rates feed expired; rates hidden until connection recovers."
+                }, JsonOptions);
+                await Response.WriteAsync(LiveDisplayStreamHub.FormatEvent("paused", pausedJson), cancellationToken);
+            }
+            else
+            {
+                var ratesJson = Encoding.UTF8.GetString(snapshot.JsonBytes);
+                await Response.WriteAsync(LiveDisplayStreamHub.FormatEvent("rates", ratesJson), cancellationToken);
+            }
+
+            await Response.Body.FlushAsync(cancellationToken);
+
+            await foreach (var frame in reader.ReadAllAsync(cancellationToken))
+            {
+                await Response.WriteAsync(frame, cancellationToken);
+                await Response.Body.FlushAsync(cancellationToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Client disconnected normally.
+        }
+        finally
+        {
+            _streamHub.Unsubscribe(subscriberId);
+        }
+    }
+
+    public sealed record ConfigPingPayload(string? Revision, string? UpdatedAt);
+
+    /// <summary>
+    /// Authenticated webhook called by pakistancurrency CRM on save to broadcast an instant
+    /// event: config notification to every SSE-connected branch TV (&lt; 1s propagation via R2 CDN).
+    /// </summary>
+    [HttpPost("config-ping")]
+    [DisableRateLimiting]
+    public IActionResult NotifyConfigChanged([FromBody] ConfigPingPayload? payload)
+    {
+        Response.Headers.CacheControl = "no-store";
+
+        var configuredKey = (_options.ConfigNotifyKey ?? string.Empty).Trim();
+        var suppliedKey = Request.Headers["X-Config-Notify-Key"].FirstOrDefault()?.Trim() ?? string.Empty;
+
+        if (string.IsNullOrEmpty(configuredKey) ||
+            !FixedTimeStringEquals(configuredKey, suppliedKey))
+        {
+            return Unauthorized(new { ok = false, error = "Unauthorized" });
+        }
+
+        var revision = SanitizeToken(payload?.Revision, 48) ?? $"r2-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+        var updatedAt = SanitizeToken(payload?.UpdatedAt, 48) ?? DateTime.UtcNow.ToString("O");
+        var notified = _streamHub?.BroadcastConfigChanged(revision, updatedAt) ?? 0;
+
+        return Ok(new { ok = true, revision, notified });
+    }
+
+    private static bool FixedTimeStringEquals(string expected, string actual)
+    {
+        var a = Encoding.UTF8.GetBytes(expected);
+        var b = Encoding.UTF8.GetBytes(actual);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private static string? SanitizeToken(string? raw, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var clean = raw.Trim();
+        return clean.Length <= maxLen ? clean : clean[..maxLen];
     }
 
     private IActionResult FailClosed(LiveDisplaySnapshot? snapshot, DateTime nowUtc, string message)

@@ -63,8 +63,9 @@ builder.Services.AddOpenApi();
 builder.Services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 builder.Services.AddScoped<ILiveRatesRepository, SqlLiveRatesRepository>();
 
-// Business logic layer (Services + Singleton Display Snapshot Poller)
+// Business logic layer (Services + Singleton Display Snapshot Poller & SSE Hub)
 builder.Services.AddScoped<ILiveRatesService, LiveRatesService>();
+builder.Services.AddSingleton<ILiveDisplayStreamHub, LiveDisplayStreamHub>();
 builder.Services.AddSingleton<ILiveDisplaySnapshotStore, LiveDisplaySnapshotStore>();
 builder.Services.AddHostedService<LiveDisplayRefreshService>();
 
@@ -128,14 +129,14 @@ app.UseAuthorization();
 
 app.MapControllers();
 
-app.MapGet("/health", (ILiveDisplaySnapshotStore store) =>
+app.MapGet("/health", (ILiveDisplaySnapshotStore store, ILiveDisplayStreamHub streamHub) =>
 {
     var snapshot = store.PeekSnapshot();
     var nowUtc = DateTime.UtcNow;
     if (snapshot is null)
     {
         return Results.Json(
-            new { status = "initializing", lastError = store.LastError, serverTimeUtc = nowUtc },
+            new { status = "initializing", activeStreams = streamHub.ActiveSubscriberCount, lastError = store.LastError, serverTimeUtc = nowUtc },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
@@ -149,6 +150,7 @@ app.MapGet("/health", (ILiveDisplaySnapshotStore store) =>
             dataChangedAtUtc = snapshot.DataChangedAtUtc,
             ageSeconds = Math.Round(ageSeconds, 1),
             rateCount = snapshot.Envelope.Rates.Count,
+            activeStreams = streamHub.ActiveSubscriberCount,
             lastError = store.LastError,
             serverTimeUtc = nowUtc
         },

@@ -4,6 +4,7 @@ using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Models.Display;
 using LiveExchangeRates.Repositories.Interfaces;
 using LiveExchangeRates.Services.Implementations;
+using LiveExchangeRates.Services.Interfaces;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
@@ -151,10 +152,109 @@ public sealed class LiveDisplayTests
         Assert.Equal("https://pakistancurrency.com", controller503.Response.Headers.AccessControlAllowOrigin.ToString());
     }
 
+    [Fact]
+    public async Task StreamHub_EnforcesCap_AndBroadcastsConfigAndRates()
+    {
+        var opts = Options.Create(new LiveDisplayOptions { MaxStreamSubscribers = 2 });
+        var hub = new LiveDisplayStreamHub(opts);
+
+        Assert.True(hub.TrySubscribe(out var id1, out var reader1));
+        Assert.True(hub.TrySubscribe(out var id2, out var reader2));
+        Assert.Equal(2, hub.ActiveSubscriberCount);
+
+        // Third subscriber must be rejected so overflow falls back to HTTP CDN polling
+        Assert.False(hub.TrySubscribe(out var id3, out _));
+        Assert.Equal(Guid.Empty, id3);
+
+        var notified = hub.BroadcastConfigChanged("r2-abc123", "2026-12-13T00:00:00Z");
+        Assert.Equal(2, notified);
+
+        var frame1 = await reader1.ReadAsync(CancellationToken.None);
+        var frame2 = await reader2.ReadAsync(CancellationToken.None);
+        Assert.Contains("event: config\n", frame1);
+        Assert.Contains("r2-abc123", frame1);
+        Assert.Equal(frame1, frame2);
+
+        hub.Unsubscribe(id1);
+        Assert.Equal(1, hub.ActiveSubscriberCount);
+        Assert.True(hub.TrySubscribe(out var id4, out _));
+        hub.Unsubscribe(id2);
+        hub.Unsubscribe(id4);
+        Assert.Equal(0, hub.ActiveSubscriberCount);
+    }
+
+    [Fact]
+    public async Task SnapshotStore_BroadcastsRatesOnlyWhenPayloadChanges()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 13, 0, 0, 0, TimeSpan.Zero));
+        var opts = Options.Create(new LiveDisplayOptions());
+        var hub = new LiveDisplayStreamHub(opts, clock);
+        Assert.True(hub.TrySubscribe(out var subId, out var reader));
+
+        var repo = new MutableLiveRatesRepository(SampleJsonLiveRates);
+        var store = CreateStore(repo, clock, opts, hub);
+
+        // First refresh broadcasts initial rates
+        await store.RefreshAsync();
+        Assert.True(reader.TryRead(out var firstFrame));
+        Assert.Contains("event: rates\n", firstFrame);
+
+        // Identical second refresh must NOT re-broadcast full rates JSON
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await store.RefreshAsync();
+        Assert.False(reader.TryRead(out _));
+
+        // Changed price MUST broadcast immediately
+        repo.CurrentJson = SampleJsonLiveRates.Replace("276.170900", "276.550000");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await store.RefreshAsync();
+        Assert.True(reader.TryRead(out var changedFrame));
+        Assert.Contains("276.55", changedFrame);
+
+        hub.Unsubscribe(subId);
+    }
+
+    [Fact]
+    public async Task ConfigPing_RequiresExactSecret_AndNotifiesSubscribers()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 13, 0, 0, 0, TimeSpan.Zero));
+        var opts = Options.Create(new LiveDisplayOptions { ConfigNotifyKey = "super-secret-key-123" });
+        var hub = new LiveDisplayStreamHub(opts, clock);
+        Assert.True(hub.TrySubscribe(out var subId, out var reader));
+
+        var repo = new FlakyLiveRatesRepository(SampleJsonLiveRates);
+        var store = CreateStore(repo, clock, opts, hub);
+        var env = new FakeHostEnvironment("Production");
+
+        // Missing key -> 401 Unauthorized
+        var badCtrl = new LiveDisplayController(store, opts, env, clock, hub)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        var res401 = badCtrl.NotifyConfigChanged(new LiveDisplayController.ConfigPingPayload("r2-1", null));
+        Assert.IsType<UnauthorizedObjectResult>(res401);
+        Assert.False(reader.TryRead(out _));
+
+        // Valid key -> 200 OK & broadcasts event: config
+        var okCtrl = new LiveDisplayController(store, opts, env, clock, hub)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        okCtrl.HttpContext.Request.Headers["X-Config-Notify-Key"] = "super-secret-key-123";
+        var res200 = okCtrl.NotifyConfigChanged(new LiveDisplayController.ConfigPingPayload("r2-live99", "2026-12-13T00:05:00Z"));
+        Assert.IsType<OkObjectResult>(res200);
+        var frame = await reader.ReadAsync(CancellationToken.None);
+        Assert.Contains("event: config\n", frame);
+        Assert.Contains("r2-live99", frame);
+
+        hub.Unsubscribe(subId);
+    }
+
     private static LiveDisplaySnapshotStore CreateStore(
         ILiveRatesRepository repo,
         TimeProvider clock,
-        IOptions<LiveDisplayOptions>? options = null)
+        IOptions<LiveDisplayOptions>? options = null,
+        ILiveDisplayStreamHub? streamHub = null)
     {
         var services = new ServiceCollection();
         services.AddScoped(_ => repo);
@@ -163,7 +263,24 @@ public sealed class LiveDisplayTests
             provider.GetRequiredService<IServiceScopeFactory>(),
             options ?? Options.Create(new LiveDisplayOptions()),
             NullLogger<LiveDisplaySnapshotStore>.Instance,
-            clock);
+            clock,
+            streamHub);
+    }
+
+    private sealed class MutableLiveRatesRepository(string json) : ILiveRatesRepository
+    {
+        public string CurrentJson { get; set; } = json;
+
+        public Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> GetLiveRatesAsync(
+            IReadOnlyDictionary<string, string?>? parameters = null,
+            CancellationToken cancellationToken = default)
+        {
+            IReadOnlyList<IReadOnlyDictionary<string, object?>> data =
+            [
+                new Dictionary<string, object?> { ["JsonLiveRates"] = CurrentJson }
+            ];
+            return Task.FromResult(data);
+        }
     }
 
     private sealed class FlakyLiveRatesRepository(string json) : ILiveRatesRepository
