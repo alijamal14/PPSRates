@@ -6,7 +6,7 @@ Read-only ASP.NET Core (`.NET 11.0`) Web API serving real-time FX exchange rates
 
 | Endpoint | Purpose | Caching / Fail-Closed Behavior |
 |---|---|---|
-| `GET /api/v1/LiveRates/display` | Public 3-second display feed (ignores query strings; excludes internal `COMMISSION`; trims symbol names) | Served from singleton 2s RAM snapshot; `ETag` `304`; `Cache-Control: public, max-age=0, s-maxage=2, must-revalidate`; static `Access-Control-Allow-Origin: https://pakistancurrency.com` (no `Vary: Origin`); **fails closed with `HTTP 503`** when snapshot age > 15s |
+| `GET /api/v1/LiveRates/display` | Public live display feed projecting `bid`, `ask`, `bidPkr`, `askPkr`, `ttRate`, `high`, `low`, `open`, `change`, `changePct`, `fetchedAtUtc`, and `dataChangedAtUtc` (ignores query strings; excludes internal `COMMISSION`; trims symbol names) | Served from singleton 2s RAM snapshot; `fetchedAtUtc`-aware `ETag` `304` (never pins stale timestamps on flat markets); `Cache-Control: public, max-age=0, s-maxage=2, must-revalidate`; static `Access-Control-Allow-Origin: https://pakistancurrency.com` (no `Vary: Origin`); **fails closed with `HTTP 503`** when snapshot age > 15s |
 | `GET /health` | Origin liveness & snapshot freshness probe | `Cache-Control: no-store`; `200` when snapshot age ≤ 15s, `503` when degraded/initializing |
 | `GET /api/v1/LiveRates` | Internal/legacy raw SP endpoint (blocked externally by Cloudflare WAF on `live-rates.mk313.com`) | Executes `GetLiveRates` with validated parameter names |
 
