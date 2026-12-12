@@ -173,11 +173,14 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 
             var bid = GetDecimal(row, "BID", "Buy", "BuyRate");
             var ask = GetDecimal(row, "ASK", "Sell", "SellRate");
+            var bidPkr = GetDecimal(row, "BID PKR", "BidPkr");
+            var askPkr = GetDecimal(row, "ASK PKR", "AskPkr");
+            var ttRate = GetDecimal(row, "TT RATE", "TtRate");
             var high = GetDecimal(row, "HIGH");
             var low = GetDecimal(row, "LOW");
             var open = GetDecimal(row, "OPEN");
 
-            list.Add(BuildItem(symbol, bid, ask, high, low, open));
+            list.Add(BuildItem(symbol, bid, ask, bidPkr, askPkr, ttRate, high, low, open));
         }
 
         return list;
@@ -201,20 +204,36 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 
             var bid = ReadJsonDecimal(el, "BID");
             var ask = ReadJsonDecimal(el, "ASK");
+            var bidPkr = ReadJsonDecimal(el, "BID PKR");
+            var askPkr = ReadJsonDecimal(el, "ASK PKR");
+            var ttRate = ReadJsonDecimal(el, "TT RATE");
             var high = ReadJsonDecimal(el, "HIGH");
             var low = ReadJsonDecimal(el, "LOW");
             var open = ReadJsonDecimal(el, "OPEN");
 
-            list.Add(BuildItem(symbol, bid, ask, high, low, open));
+            list.Add(BuildItem(symbol, bid, ask, bidPkr, askPkr, ttRate, high, low, open));
         }
 
         return list;
     }
 
-    private static DisplayRateItem BuildItem(string symbol, decimal bid, decimal ask, decimal high, decimal low, decimal open)
+    private static DisplayRateItem BuildItem(
+        string symbol,
+        decimal bid,
+        decimal ask,
+        decimal bidPkr,
+        decimal askPkr,
+        decimal ttRate,
+        decimal high,
+        decimal low,
+        decimal open)
     {
+        var effectiveBidPkr = bidPkr > 0 ? bidPkr : bid;
+        var effectiveAskPkr = askPkr > 0 ? askPkr : ask;
+
         decimal? change = null;
         decimal? changePct = null;
+        // HIGH, LOW, and OPEN share the same quote scale as BID/ASK.
         var reference = bid > 0 ? bid : ask;
         if (open > 0 && reference > 0)
         {
@@ -226,6 +245,9 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
             Symbol: symbol.ToUpperInvariant(),
             Bid: bid,
             Ask: ask,
+            BidPkr: effectiveBidPkr,
+            AskPkr: effectiveAskPkr,
+            TtRate: ttRate,
             High: high,
             Low: low,
             Open: open,

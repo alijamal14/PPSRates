@@ -18,7 +18,7 @@ namespace LiveExchangeRates.Tests;
 public sealed class LiveDisplayTests
 {
     private const string SampleJsonLiveRates =
-        """[{"SYMBOL":"PKR","BID":"276.170900","ASK":"277.010000","HIGH":"276.180000","LOW":"275.960000","OPEN":"275.960000","COMMISSION":99.50},{"SYMBOL":"EUR ","BID":"1.084450","ASK":"1.084480","HIGH":"1.084530","LOW":"1.076030","OPEN":"1.076310","COMMISSION":42.0}]""";
+        """[{"SYMBOL":"PKR","BID":"276.170900","ASK":"277.010000","BID PKR":"276.170900","ASK PKR":"277.010000","TT RATE":"277.250000","HIGH":"276.180000","LOW":"275.960000","OPEN":"275.960000","COMMISSION":99.50},{"SYMBOL":"EUR ","BID":"1.084450","ASK":"1.084480","BID PKR":"299.500000","ASK PKR":"301.250000","TT RATE":"302.100000","HIGH":"1.084530","LOW":"1.076030","OPEN":"1.076310","COMMISSION":42.0}]""";
 
     [Fact]
     public void ParseDisplayRates_TrimsSymbols_ComputesChange_AndExcludesCommission()
@@ -34,10 +34,16 @@ public sealed class LiveDisplayTests
         Assert.Equal("PKR", items[0].Symbol);
         Assert.Equal(276.170900m, items[0].Bid);
         Assert.Equal(277.010000m, items[0].Ask);
+        Assert.Equal(276.170900m, items[0].BidPkr);
+        Assert.Equal(277.010000m, items[0].AskPkr);
+        Assert.Equal(277.250000m, items[0].TtRate);
         Assert.Equal(0.210900m, items[0].Change);
         Assert.NotNull(items[0].ChangePct);
 
         Assert.Equal("EUR", items[1].Symbol); // trimmed trailing space
+        Assert.Equal(299.500000m, items[1].BidPkr);
+        Assert.Equal(301.250000m, items[1].AskPkr);
+        Assert.Equal(302.100000m, items[1].TtRate);
         var serialized = JsonSerializer.Serialize(items);
         Assert.DoesNotContain("COMMISSION", serialized, StringComparison.OrdinalIgnoreCase);
     }
