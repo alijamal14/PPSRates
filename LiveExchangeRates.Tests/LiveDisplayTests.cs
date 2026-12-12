@@ -65,6 +65,26 @@ public sealed class LiveDisplayTests
     }
 
     [Fact]
+    public async Task SnapshotStore_AdvancesETag_WhenFetchedAtAdvancesOnUnchangedRates()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 12, 5, 0, 0, TimeSpan.Zero));
+        var repo = new FlakyLiveRatesRepository(SampleJsonLiveRates);
+        var store = CreateStore(repo, clock);
+
+        var first = await store.RefreshAsync();
+        Assert.NotNull(first);
+
+        clock.Advance(TimeSpan.FromSeconds(4));
+        var second = await store.RefreshAsync();
+        Assert.NotNull(second);
+
+        Assert.Equal(first.PayloadHash, second.PayloadHash);
+        Assert.Equal(first.DataChangedAtUtc, second.DataChangedAtUtc);
+        Assert.NotEqual(first.FetchedAtUtc, second.FetchedAtUtc);
+        Assert.NotEqual(first.ETag, second.ETag); // prevents CDN 304 from pinning an old fetchedAtUtc
+    }
+
+    [Fact]
     public async Task LiveDisplayController_ReturnsCached200_304OnEtag_StaticCors_AndFailsClosed503WhenExpired()
     {
         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 11, 10, 0, 0, TimeSpan.Zero));

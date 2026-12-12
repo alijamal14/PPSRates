@@ -95,10 +95,10 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
                 Rates: items);
 
             var envelopeBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions);
-            // Include fetchedAt second bucket or payload hash in ETag?
-            // Keep ETag tied to payloadHash + 15s heartbeat window or pure payloadHash:
-            // Pure payloadHash lets 304 Not Modified save bandwidth while HTTP Date + X-Snapshot-Age-Seconds prove liveness!
-            var etag = $"\"{payloadHash}\"";
+            // Include the verified SQL fetch second in ETag so CDN/browser 304 REVALIDATED never
+            // re-serves an older body's fetchedAtUtc when market prices are unchanged (e.g. weekends).
+            var fetchedEpochSec = new DateTimeOffset(nowUtc, TimeSpan.Zero).ToUnixTimeSeconds();
+            var etag = $"\"{payloadHash}-{fetchedEpochSec}\"";
 
             var next = new LiveDisplaySnapshot(
                 Envelope: envelope,
