@@ -101,6 +101,40 @@ public sealed class LiveDisplayController : ControllerBase
     }
 
     /// <summary>
+    /// RAM-backed intraday tick history ring buffer (max 120 points/symbol, 0 SQL queries)
+    /// so newly opened branch TVs immediately display a live curve on page load.
+    /// </summary>
+    [HttpGet("history")]
+    [HttpHead("history")]
+    public async Task<IActionResult> GetDisplayHistory(CancellationToken cancellationToken)
+    {
+        ApplyStaticCorsHeader();
+
+        var snapshot = await _snapshotStore.GetSnapshotAsync(cancellationToken);
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+        if (snapshot is null || snapshot.Envelope.Rates.Count == 0)
+        {
+            return FailClosed(null, nowUtc, "Live rates history is initializing.");
+        }
+
+        var ageSeconds = Math.Max(0, (nowUtc - snapshot.FetchedAtUtc).TotalSeconds);
+        var hardExpire = Math.Max(5, _options.HardExpireAfterSeconds);
+        if (ageSeconds > hardExpire)
+        {
+            return FailClosed(snapshot, nowUtc, "Live rates feed expired.");
+        }
+
+        var historyBytes = _snapshotStore.PeekHistoryJsonBytes();
+        if (historyBytes is null || historyBytes.Length == 0)
+        {
+            return FailClosed(snapshot, nowUtc, "Live rates history is empty.");
+        }
+
+        Response.Headers.CacheControl = "public, max-age=0, s-maxage=10, must-revalidate";
+        return File(historyBytes, "application/json; charset=utf-8");
+    }
+
+    /// <summary>
     /// Real-time Server-Sent Events (SSE) push stream for branch TVs &amp; desktop PWAs.
     /// Sends initial rates immediately, pushes rate JSON only when prices actually move, emits an 8s
     /// tiny liveness heartbeat on flat markets, and broadcasts instant CRM config-change notifications.

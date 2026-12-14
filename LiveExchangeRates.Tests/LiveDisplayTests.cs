@@ -250,6 +250,41 @@ public sealed class LiveDisplayTests
         hub.Unsubscribe(subId);
     }
 
+    [Fact]
+    public async Task SnapshotStore_RecordsHistoryRingBuffer_AndServesHistoryEndpoint()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 14, 8, 0, 0, TimeSpan.Zero));
+        var opts = Options.Create(new LiveDisplayOptions());
+        var repo = new MutableLiveRatesRepository(SampleJsonLiveRates);
+        var store = CreateStore(repo, clock, opts);
+
+        // Initial snapshot records point 1
+        await store.RefreshAsync();
+        // Identical refresh 2s later must NOT add duplicate point
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await store.RefreshAsync();
+        // Changed price adds point 2
+        repo.CurrentJson = SampleJsonLiveRates.Replace("276.170900", "276.420000");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await store.RefreshAsync();
+        // Idle refresh 65s later adds heartbeat timeline point 3
+        clock.Advance(TimeSpan.FromSeconds(65));
+        await store.RefreshAsync();
+
+        var env = new FakeHostEnvironment("Production");
+        var ctrl = new LiveDisplayController(store, opts, env, clock)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        var result = await ctrl.GetDisplayHistory(CancellationToken.None);
+        var fileRes = Assert.IsType<FileContentResult>(result);
+        using var doc = System.Text.Json.JsonDocument.Parse(fileRes.FileContents);
+        Assert.True(doc.RootElement.GetProperty("success").GetBoolean());
+        var pkrPts = doc.RootElement.GetProperty("points").GetProperty("PKR");
+        Assert.Equal(3, pkrPts.GetArrayLength());
+        Assert.Equal(276.420000m, pkrPts[1][1].GetDecimal());
+    }
+
     private static LiveDisplaySnapshotStore CreateStore(
         ILiveRatesRepository repo,
         TimeProvider clock,

@@ -18,14 +18,19 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private const int MaxHistoryPointsPerSymbol = 120;
+    private const long IdleHistorySampleIntervalMs = 60_000;
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly LiveDisplayOptions _options;
     private readonly ILogger<LiveDisplaySnapshotStore> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly ILiveDisplayStreamHub? _streamHub;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private readonly Dictionary<string, Queue<(long TsMs, decimal Bid, decimal Ask)>> _history = new(StringComparer.OrdinalIgnoreCase);
 
     private volatile LiveDisplaySnapshot? _current;
+    private volatile byte[]? _historyJsonBytes;
     private volatile string? _lastError;
 
     public LiveDisplaySnapshotStore(
@@ -45,6 +50,8 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
     public string? LastError => _lastError;
 
     public LiveDisplaySnapshot? PeekSnapshot() => _current;
+
+    public byte[]? PeekHistoryJsonBytes() => _historyJsonBytes;
 
     public async Task<LiveDisplaySnapshot?> GetSnapshotAsync(CancellationToken cancellationToken = default)
     {
@@ -115,6 +122,7 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 
             _current = next;
             _lastError = null;
+            RecordHistoryPoints(items, nowUtc);
             if (changed)
             {
                 _streamHub?.BroadcastRates(next);
@@ -135,6 +143,70 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
         {
             _refreshLock.Release();
         }
+    }
+
+    private void RecordHistoryPoints(IReadOnlyList<DisplayRateItem> items, DateTime nowUtc)
+    {
+        var tsMs = new DateTimeOffset(nowUtc, TimeSpan.Zero).ToUnixTimeMilliseconds();
+        var updated = false;
+
+        foreach (var item in items)
+        {
+            if (string.IsNullOrWhiteSpace(item.Symbol)) continue;
+            var bid = item.BidPkr > 0m ? item.BidPkr : item.Bid;
+            var ask = item.AskPkr > 0m ? item.AskPkr : item.Ask;
+            if (bid <= 0m && ask <= 0m) continue;
+
+            if (!_history.TryGetValue(item.Symbol, out var q))
+            {
+                q = new Queue<(long TsMs, decimal Bid, decimal Ask)>(MaxHistoryPointsPerSymbol + 1);
+                _history[item.Symbol] = q;
+            }
+
+            var shouldAppend = q.Count == 0;
+            if (!shouldAppend)
+            {
+                (long TsMs, decimal Bid, decimal Ask) last = default;
+                foreach (var entry in q) last = entry;
+                if (last.Bid != bid || last.Ask != ask || (tsMs - last.TsMs) >= IdleHistorySampleIntervalMs)
+                {
+                    shouldAppend = true;
+                }
+            }
+
+            if (shouldAppend)
+            {
+                q.Enqueue((tsMs, bid, ask));
+                while (q.Count > MaxHistoryPointsPerSymbol)
+                {
+                    q.Dequeue();
+                }
+                updated = true;
+            }
+        }
+
+        if (!updated && _historyJsonBytes is not null) return;
+
+        var points = new Dictionary<string, object[][]>(_history.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in _history)
+        {
+            var arr = new object[kv.Value.Count][];
+            var idx = 0;
+            foreach (var pt in kv.Value)
+            {
+                arr[idx++] = [pt.TsMs, pt.Bid, pt.Ask];
+            }
+            points[kv.Key] = arr;
+        }
+
+        var payload = new
+        {
+            success = true,
+            updatedAtUtc = nowUtc,
+            maxPoints = MaxHistoryPointsPerSymbol,
+            points,
+        };
+        _historyJsonBytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
     }
 
     /// <summary>
