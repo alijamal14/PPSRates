@@ -7,6 +7,9 @@ Read-only ASP.NET Core (`.NET 11.0`) Web API serving real-time FX exchange rates
 | Endpoint | Purpose | Caching / Fail-Closed Behavior |
 |---|---|---|
 | `GET /api/v1/LiveRates/display` | Public live display feed projecting `bid`, `ask`, `bidPkr`, `askPkr`, `ttRate`, `high`, `low`, `open`, `change`, `changePct`, `fetchedAtUtc`, and `dataChangedAtUtc` (ignores query strings; excludes internal `COMMISSION`; trims symbol names) | Served from singleton 2s RAM snapshot; `fetchedAtUtc`-aware `ETag` `304` (never pins stale timestamps on flat markets); `Cache-Control: public, max-age=0, s-maxage=2, must-revalidate`; static `Access-Control-Allow-Origin: https://pakistancurrency.com` (no `Vary: Origin`); **fails closed with `HTTP 503`** when snapshot age > 15s |
+| `GET /api/v1/LiveRates/display/stream` | Real-time SSE broadcaster pushing `rates`, `heartbeat`, `stale`, and `config-changed` events to connected TVs | Up to 600 concurrent SSE clients (`Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`); automatic client fallback to `/display` polling if unavailable |
+| `POST /api/v1/LiveRates/display/config-ping` | Authenticated webhook triggered by CRM saves (`X-Display-Webhook-Secret`) to broadcast `config-changed` over SSE | Zero-polling CRM config delivery; TVs immediately refetch `/data/live-display-config.json` from CDN |
+| `GET /api/v1/LiveRates/display/history` | RAM-backed intraday tick history ring buffer (`LiveDisplayHistoryStore`) powering the Live Currency Graph | `Cache-Control: public, max-age=0, s-maxage=10, must-revalidate`; zero SQL queries |
 | `GET /health` | Origin liveness & snapshot freshness probe | `Cache-Control: no-store`; `200` when snapshot age ≤ 15s, `503` when degraded/initializing |
 | `GET /api/v1/LiveRates` | Internal/legacy raw SP endpoint (blocked externally by Cloudflare WAF on `live-rates.mk313.com`) | Executes `GetLiveRates` with validated parameter names |
 
