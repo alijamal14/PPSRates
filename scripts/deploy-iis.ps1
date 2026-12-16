@@ -50,7 +50,7 @@ Expand-Archive -Path `$zip -DestinationPath `$dest -Force
 Remove-Item -Path `$zip -Force -ErrorAction SilentlyContinue
 Start-WebAppPool -Name `$pool
 Start-Sleep -Seconds 2
-Write-Output "PoolState=$((Get-WebAppPoolState -Name `$pool).Value)"
+Write-Output "PoolState=`$((Get-WebAppPoolState -Name `$pool).Value)"
 "@
 
 $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($deployScript))
