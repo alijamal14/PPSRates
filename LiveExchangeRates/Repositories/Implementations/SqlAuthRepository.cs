@@ -1,3 +1,4 @@
+using LiveExchangeRates.Models.Display;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
@@ -461,7 +462,7 @@ VALUES (@PairingId, @Code, @DeviceId, @RequestedName, 'PENDING', @ExpiresAtUtc);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
 SELECT P.Status, P.IssuedTokenPlain, P.DeviceId, P.ExpiresAtUtc,
-       D.Name, D.LocationId, D.ZoneId, D.DisplayType, D.Status AS DeviceStatus, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp
+       D.Name, D.LocationId, D.ZoneId, D.DisplayType, D.Status AS DeviceStatus, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
 FROM auth.DevicePairings AS P
 LEFT JOIN auth.Devices AS D ON P.DeviceId = D.DeviceId
 WHERE P.PairingId = @PairingId;";
@@ -656,6 +657,7 @@ IF EXISTS (SELECT 1 FROM auth.Devices WHERE DeviceId = @DeviceId)
 BEGIN
     UPDATE auth.Devices
     SET Name = @Name, LocationId = @LocationId, ZoneId = @ZoneId, DisplayType = @DisplayType,
+        AppliedRevision = NULL, AppVersion = NULL, HeartbeatAtUtc = NULL,
         TokenHash = @TokenHash, Status = 'ACTIVE', PairedBy = @PairedBy, PairedAtUtc = SYSUTCDATETIME()
     WHERE DeviceId = @DeviceId;
 END
@@ -766,13 +768,26 @@ WHERE TokenHash = @TokenHash AND Status = 'ACTIVE';";
         return record;
     }
 
+    public async Task<bool> RecordHeartbeatAsync(Guid deviceId, string revision, string version, CancellationToken cancellationToken)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"UPDATE auth.Devices SET AppliedRevision = @Revision,
+            AppVersion = @Version, HeartbeatAtUtc = SYSUTCDATETIME()
+            WHERE DeviceId = @DeviceId AND Status = 'ACTIVE'";
+        AddGuidParam(cmd, "@DeviceId", deviceId);
+        AddParam(cmd, "@Revision", revision);
+        AddParam(cmd, "@Version", version);
+        return await cmd.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
     public async Task<IReadOnlyList<DeviceSummary>> GetDevicesAsync(int staleAlertMinutes, CancellationToken cancellationToken = default)
     {
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
 SELECT D.DeviceId, D.Name, D.LocationId, ISNULL(L.Location, ''), D.ZoneId, ISNULL(Z.ZoneName, ''),
-       D.DisplayType, D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp
+       D.DisplayType, D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
 FROM auth.Devices AS D
 LEFT JOIN dbo.Locations AS L ON D.LocationId = L.Id
 LEFT JOIN dbo.Zones AS Z ON D.ZoneId = Z.ZoneID
@@ -800,7 +815,10 @@ ORDER BY D.Status ASC, D.PairedAtUtc DESC;";
                 pairedAt,
                 lastSeen,
                 r.IsDBNull(10) ? null : r.GetString(10),
-                isStale));
+                isStale,
+                r.IsDBNull(11) ? null : r.GetString(11),
+                r.IsDBNull(12) ? null : r.GetString(12),
+                r.IsDBNull(13) ? null : DateTime.SpecifyKind(r.GetDateTime(13), DateTimeKind.Utc)));
         }
         return list;
     }
@@ -815,7 +833,7 @@ ORDER BY D.Status ASC, D.PairedAtUtc DESC;";
             await using (var cmd = conn.CreateCommand())
             {
                 cmd.Transaction = tx;
-                cmd.CommandText = "UPDATE auth.Devices SET Status = 'REVOKED' WHERE DeviceId = @DeviceId;";
+                cmd.CommandText = "UPDATE auth.Devices SET AppliedRevision = NULL, AppVersion = NULL, HeartbeatAtUtc = NULL, Status = 'REVOKED' WHERE DeviceId = @DeviceId;";
                 AddGuidParam(cmd, "@DeviceId", deviceId);
                 rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
@@ -850,29 +868,22 @@ ORDER BY D.Status ASC, D.PairedAtUtc DESC;";
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-SELECT TOP 1 SettingId, ScopeType, ScopeId, Revision, ConfigJson, UpdatedAtUtc, RowVersion
+SELECT SettingId, ScopeType, ScopeId, Revision, ConfigJson, UpdatedAtUtc, RowVersion
 FROM display.Settings
 WHERE (ScopeType = 'LOCATION' AND @LocationId IS NOT NULL AND ScopeId = @LocationId)
    OR (ScopeType = 'ZONE'     AND @ZoneId IS NOT NULL     AND ScopeId = @ZoneId)
    OR (ScopeType = 'GLOBAL'   AND ScopeId = 0)
-ORDER BY CASE ScopeType WHEN 'LOCATION' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END;";
+ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END;";
         AddNullableIntParam(cmd, "@ZoneId", zoneId);
         AddNullableIntParam(cmd, "@LocationId", locationId);
 
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
-        if (!await r.ReadAsync(cancellationToken))
-        {
-            return null;
-        }
-
-        return new DisplaySettingsRecord(
-            r.GetInt32(0),
-            r.GetString(1),
-            r.GetInt32(2),
-            r.GetString(3),
-            r.GetString(4),
-            DateTime.SpecifyKind(r.GetDateTime(5), DateTimeKind.Utc),
-            (byte[])r.GetValue(6));
+        var layers = new List<DisplaySettingsRecord>();
+        while (await r.ReadAsync(cancellationToken))
+            layers.Add(new DisplaySettingsRecord(r.GetInt32(0), r.GetString(1), r.GetInt32(2),
+                r.GetString(3), r.GetString(4), DateTime.SpecifyKind(r.GetDateTime(5), DateTimeKind.Utc),
+                (byte[])r.GetValue(6)));
+        return DisplayConfiguration.Resolve(layers);
     }
 
     public async Task<IReadOnlyList<DisplaySettingsRecord>> GetAllDisplaySettingsAsync(CancellationToken cancellationToken = default)
@@ -923,6 +934,20 @@ ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END, Scop
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         try
         {
+            if (normalizedScope != "GLOBAL")
+            {
+                await using var check = conn.CreateCommand();
+                check.Transaction = tx;
+                check.CommandText = normalizedScope == "ZONE"
+                    ? "SELECT ZoneID FROM dbo.Zones WHERE ZoneID = @ScopeId"
+                    : "SELECT Id FROM dbo.Locations WHERE Id = @ScopeId";
+                AddIntParam(check, "@ScopeId", scopeId);
+                if (await check.ExecuteScalarAsync(cancellationToken) is null)
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return (400, "Unknown configuration scope.", null);
+                }
+            }
             byte[]? currentVersion = null;
             string? beforeJson = null;
 
@@ -940,7 +965,7 @@ ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END, Scop
                 }
             }
 
-            if (currentVersion is not null && expectedRowVersion is not null && !currentVersion.AsSpan().SequenceEqual(expectedRowVersion))
+            if (!currentVersion.AsSpan().SequenceEqual(expectedRowVersion))
             {
                 await tx.RollbackAsync(cancellationToken);
                 return (412, "Concurrent display settings update detected; reload before saving.", null);
@@ -1499,7 +1524,7 @@ VALUES (@ActorGuid, @ActorUsername, @Action, @EntityType, @EntityId, @BeforeJson
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default, string? entityId = null)
     {
         var boundedLimit = Math.Clamp(limit, 1, 500);
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
@@ -1508,10 +1533,12 @@ VALUES (@ActorGuid, @ActorUsername, @Action, @EntityType, @EntityId, @BeforeJson
 SELECT TOP (@Limit) AuditId, OccurredAtUtc, ActorLoginGUID, ActorUsername, Action, EntityType, EntityId, BeforeJson, AfterJson, IpAddress, CorrelationId
 FROM audit.ChangeLog
 WHERE (@EntityType IS NULL OR EntityType = @EntityType)
+  AND (@EntityId IS NULL OR EntityId = @EntityId)
 ORDER BY AuditId DESC;";
         AddIntParam(cmd, "@Limit", boundedLimit);
         AddParam(cmd, "@EntityType", string.IsNullOrWhiteSpace(entityType) ? null : entityType.Trim().ToUpperInvariant());
 
+        AddParam(cmd, "@EntityId", entityId);
         var list = new List<AuditLogEntry>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await r.ReadAsync(cancellationToken))

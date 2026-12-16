@@ -1,0 +1,116 @@
+using System.Text.Json.Nodes;
+using LiveExchangeRates.Models.Auth;
+
+namespace LiveExchangeRates.Models.Display;
+
+public static class DisplayConfiguration
+{
+    // Rows arrive in increasing specificity. Lists are ordered, atomic settings.
+    public static DisplaySettingsRecord? Resolve(IEnumerable<DisplaySettingsRecord> ordered)
+    {
+        var config = new JsonObject();
+        DisplaySettingsRecord? last = null;
+        DisplaySettingsRecord? newest = null;
+        foreach (var row in ordered)
+        {
+            if (last is null && row.ScopeType != "GLOBAL") return null;
+            Merge(config, JsonNode.Parse(row.ConfigJson)!.AsObject());
+            last = row;
+            if (newest is null || row.RowVersion.AsSpan().SequenceCompareTo(newest.RowVersion) > 0)
+                newest = row;
+        }
+        return last is null ? null : last with {
+            ConfigJson = config.ToJsonString(), Revision = newest!.Revision,
+            RowVersion = newest.RowVersion, UpdatedAtUtc = newest.UpdatedAtUtc
+        };
+    }
+
+    private static void Merge(JsonObject result, JsonObject patch)
+    {
+        foreach (var (key, value) in patch)
+        {
+            if (value is JsonObject nested && result[key] is JsonObject existing) Merge(existing, nested);
+            else result[key] = value?.DeepClone();
+        }
+    }
+
+    private static readonly Dictionary<string, (int Min, int Max)> Ranges = new()
+    {
+        ["compactRowsPerPage"] = (4,10), ["compactPageSeconds"] = (5,30),
+        ["compactSpotlightEveryCycles"] = (0,5), ["compactSpotlightSeconds"] = (4,15),
+        ["globeQrSpotlightSeconds"] = (7,60), ["graphRotateSeconds"] = (5,60),
+        ["decimalPlaces"] = (2,6), ["pctDecimalPlaces"] = (2,6),
+        ["pollIntervalSeconds"] = (2,60), ["changeFadeSeconds"] = (10,300),
+        ["feedStallSeconds"] = (30,1800), ["stallTempRevealSeconds"] = (60,180),
+        ["announcementRotateSeconds"] = (4,60)
+    };
+
+    private static readonly HashSet<string> Flags = [
+        "autoHideEmptyTt","showTicker","showSidePanel","showGlobe","graphRotateEnabled",
+        "graphShowAskLine","showFeedbackQr","showChanges","showDayRange","weekendSlowPoll",
+        "enableFeedStallShield","stallShieldWeekdaysOnly","enableStallShieldSaturday",
+        "enableStallShieldSunday","autoRefreshOnRelease","showVersionBadge"
+    ];
+
+    public static string? Validate(string json, bool global)
+    {
+        if (json.Length > 100_000 || JsonNode.Parse(json) is not JsonObject obj)
+            return "Expected a display settings object under 100,000 characters.";
+        if (global)
+        {
+            string[] required = ["displayProfile", "columnsByProfile", "symbolOrder", "announcements",
+                "graphRotateSymbols", "graphDefaultSymbol", "sideVisualMode", "globeOptions",
+                "tickerFooterText", "ppsSupportPhones"];
+            var missing = required.Concat(Flags).Concat(Ranges.Keys).FirstOrDefault(k => !obj.ContainsKey(k));
+            if (missing is not null) return $"Global configuration is missing {missing}.";
+            if (obj["columnsByProfile"] is not JsonObject { Count: 3 } ||
+                obj["globeOptions"] is not JsonObject { Count: 7 })
+                return "Include all three screen layouts and all globe layers.";
+        }
+        foreach (var (key, value) in obj)
+        {
+            var valid = key switch {
+                "defaultZoneId" => value is null || Integer(value, 1, int.MaxValue),
+                "updatedAt" => value is null || Text(value, 64),
+                "performanceProfile" => value?.ToString() is "auto" or "premium" or "balanced" or "eco",
+                "motionStyle" => value?.ToString() is "full" or "subtle" or "reduced",
+                "displayProfile" => value?.ToString() is "compact24" or "compact32" or "standard",
+                "sideVisualMode" => value?.ToString() is "graph" or "globe" or "both",
+                "tickerFooterText" => Text(value, 140),
+                "ppsSupportPhones" => Text(value, 120),
+                "graphDefaultSymbol" => Symbol(value),
+                "symbolOrder" or "graphRotateSymbols" => value is JsonArray symbols &&
+                    symbols.All(Symbol) && symbols.Select(s => s!.ToString()).Distinct().Count() == symbols.Count,
+                "announcements" => value is JsonArray slides && slides.Count <= 20 &&
+                    slides.All(s => s is JsonObject && Text(s["title"], 80) && Text(s["id"], 32)
+                        && s["body"] is JsonValue body && body.TryGetValue<string>(out var content) && content.Length <= 240
+                        && Boolean(s["active"]) && (s["kicker"] is null || Text(s["kicker"], 48))
+                        && s["icon"]?.ToString() is "clock" or "phone" or "whatsapp" or "id-card" or "calendar" or "shield" or "megaphone" or "sparkles")
+                    && slides.Select(s => s!["id"]!.ToString()).Distinct().Count() == slides.Count,
+                "globeOptions" => value is JsonObject layers && layers.All(l =>
+                    l.Key is "showBoxes" or "showRates" or "showTimes" or "showMaps" or "showFlags" or "showLines" or "showSunlight"
+                    && Boolean(l.Value)),
+                "columnsByProfile" => value is JsonObject profiles && profiles.All(p =>
+                    p.Key is "compact24" or "compact32" or "standard" && p.Value is JsonArray cols &&
+                    cols.Count is > 0 and <= 7 && cols.All(c => c is JsonObject &&
+                    c["key"]?.ToString() is "currency" or "bid" or "ask" or "tt" or "openDay" or "dayRange" or "localTime"
+                    && Boolean(c["visible"]) && Text(c["label"], 28)) &&
+                    cols.Any(c => c!["visible"]!.GetValue<bool>()) &&
+                    cols.Select(c => c!["key"]!.ToString()).Distinct().Count() == cols.Count),
+                _ when Flags.Contains(key) => Boolean(value),
+                _ when Ranges.TryGetValue(key, out var range) => Integer(value, range.Min, range.Max),
+                _ => false
+            };
+            if (!valid) return $"Invalid display setting: {key}.";
+        }
+        return null;
+    }
+
+    private static bool Symbol(JsonNode? n) => Text(n, 8) && n!.ToString().Length >= 2 &&
+        n.ToString().All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9');
+    private static bool Text(JsonNode? n, int max) => n is JsonValue v &&
+        v.TryGetValue<string>(out var t) && !string.IsNullOrWhiteSpace(t) && t.Length <= max;
+    private static bool Integer(JsonNode? n, int min, int max) => n is JsonValue v &&
+        v.TryGetValue<int>(out var i) && i >= min && i <= max;
+    private static bool Boolean(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out _);
+}

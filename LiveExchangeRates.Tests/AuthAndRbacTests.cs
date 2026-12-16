@@ -179,6 +179,30 @@ public sealed class AuthAndRbacTests
             Task.CompletedTask;
     }
 
+    [Fact]
+    public async Task DisplaySettings_EnforcesDeviceScopeAndRevisionPreconditions()
+    {
+        var repo = new StubConflictAuthRepo();
+        var controller = new DisplaySettingsController(repo, new LiveDisplayStreamHub(Options.Create(new LiveDisplayOptions())))
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        var ctx = controller.HttpContext;
+        var request = new UpsertDisplaySettingsRequest("ZONE", 2, new { showTicker = true });
+        Assert.IsType<UnauthorizedObjectResult>(await controller.GetEffective(null, null, default));
+        AuthCookieHelper.SetPrincipal(ctx, new PpsPrincipal { IsDevice = true, DeviceZoneId = 2, DeviceLocationId = 9 });
+        await controller.GetEffective(5, 12, default);
+        Assert.Equal((2, 9), repo.ReadScope);
+        Assert.IsType<UnauthorizedObjectResult>(await controller.Upsert(request, default));
+        AuthCookieHelper.SetPrincipal(ctx, new PpsPrincipal {
+            Roles = new HashSet<string> { RoleNames.ZoneManager }, AllowedZoneIds = new HashSet<int> { 2 }
+        });
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(await controller.Upsert(request with { ScopeId = 5 }, default)).StatusCode);
+        Assert.Equal(428, Assert.IsType<ObjectResult>(await controller.Upsert(request, default)).StatusCode);
+        ctx.Request.Headers.IfNoneMatch = "*";
+        Assert.IsType<BadRequestObjectResult>(await controller.Upsert(request with { Config = new { decimalPlaces = 0 } }, default));
+    }
+
     private sealed class StubConflictAuthRepo : IAuthRepository
     {
         public Task<PricingUpdateResult> UpdateZonePricingAuditedAsync(int zoneId, string zoneSettingsFlatJson, byte[]? expectedRowVersion, Guid? actorGuid, string? actorUsername, string? ipAddress, string? correlationId, CancellationToken cancellationToken = default) =>
@@ -208,7 +232,13 @@ public sealed class AuthAndRbacTests
         public Task<DeviceAuthRecord?> ValidateDeviceTokenAsync(byte[] tokenHash, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<DeviceSummary>> GetDevicesAsync(int staleAlertMinutes, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<(bool Found, long NewEpoch)> RevokeDeviceAsync(Guid deviceId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<DisplaySettingsRecord?> GetEffectiveDisplaySettingsAsync(int? zoneId, int? locationId, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<bool> RecordHeartbeatAsync(Guid deviceId, string revision, string version, CancellationToken cancellationToken) => throw new NotImplementedException();
+        public (int?, int?) ReadScope { get; private set; }
+        public Task<DisplaySettingsRecord?> GetEffectiveDisplaySettingsAsync(int? zoneId, int? locationId, CancellationToken cancellationToken = default)
+        {
+            ReadScope = (zoneId, locationId);
+            return Task.FromResult<DisplaySettingsRecord?>(null);
+        }
         public Task<IReadOnlyList<DisplaySettingsRecord>> GetAllDisplaySettingsAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<(int StatusCode, string Message, DisplaySettingsRecord? Record)> UpsertDisplaySettingsAsync(string scopeType, int scopeId, string revision, string configJson, byte[]? expectedRowVersion, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<LocationSummary>> GetLocationsAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
@@ -219,7 +249,7 @@ public sealed class AuthAndRbacTests
         public Task<(bool Ok, string? Error, AdminUserSummary? User)> CreateUserAsync(CreateUserRequest request, string passwordHashV2, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<(bool Ok, string? Error)> UpdateUserRolesAndScopesAsync(Guid loginGuid, UpdateUserRolesScopesRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task WriteAuditAsync(Guid? actorGuid, string? actorUsername, string action, string entityType, string entityId, string? beforeJson, string? afterJson, string? ipAddress, string? correlationId = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default, string? entityId = null) => throw new NotImplementedException();
     }
 
     private sealed class FakeClock(DateTimeOffset start) : TimeProvider

@@ -36,6 +36,8 @@ public interface IAuthRepository
     Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default);
     Task<long> IncrementRevocationEpochAsync(CancellationToken cancellationToken = default);
 
+    Task<bool> RecordHeartbeatAsync(Guid deviceId, string revision, string version, CancellationToken cancellationToken);
+
     // Device pairing & device auth
     Task<(Guid PairingId, string Code, DateTime ExpiresAtUtc)> StartDevicePairingAsync(
         string? requestedName,
@@ -111,5 +113,5 @@ public interface IAuthRepository
         string? correlationId = null,
         CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default, string? entityId = null);
 }
