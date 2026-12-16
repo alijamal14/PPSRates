@@ -33,13 +33,19 @@ try {
     Write-Output "/rates/api/auth/me -> HTTP $([int]$meRes.StatusCode) | CacheControl=$($meRes.Headers.CacheControl)"
     if ([int]$meRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for unauthenticated /rates/api/auth/me.' }
 
+    $me = $meRes.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+    if ($me.authRequired -isnot [bool]) { throw 'Missing authentication policy in /auth/me.' }
     $dsRes = $client.GetAsync("$PortalBase/rates/api/display-settings").GetAwaiter().GetResult()
-    $dsObj = $dsRes.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
-    Write-Output "/rates/api/display-settings -> HTTP $([int]$dsRes.StatusCode) | ok=$($dsObj.ok) | scope=$($dsObj.scopeType) | rev=$($dsObj.revision)"
-    if ([int]$dsRes.StatusCode -ne 200 -or -not $dsObj.ok) { throw 'Display settings check failed.' }
+    Write-Output "/rates/api/display-settings -> HTTP $([int]$dsRes.StatusCode)"
+    if ([int]$dsRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous settings access.' }
 
     foreach ($z in @(1, 2)) {
         $zr = $client.GetAsync("$PortalBase/rates/api/LiveRates/display/zones/$z").GetAwaiter().GetResult()
+        if ($me.authRequired) {
+            if ([int]$zr.StatusCode -ne 401) { throw "Expected HTTP 401 for anonymous zone $z access." }
+            Write-Output "Zone $z requires authentication. Verify pricing on a paired screen."
+            continue
+        }
         $zObj = $zr.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
         $usd = $zObj.rates | Where-Object { $_.symbol -eq 'USD' } | Select-Object -First 1
         Write-Output "/rates/api/LiveRates/display/zones/$z -> HTTP $([int]$zr.StatusCode) | count=$($zObj.rates.Count) | USD BID=$($usd.bidPkr) ASK=$($usd.askPkr)"

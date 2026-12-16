@@ -1,11 +1,10 @@
+using LiveExchangeRates.Models.Display;
 using System.Text.Json;
 using LiveExchangeRates.Models.Auth;
-using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Repositories.Interfaces;
 using LiveExchangeRates.Services.Auth;
 using LiveExchangeRates.Services.Interfaces;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Options;
 
 namespace LiveExchangeRates.Controllers;
 
@@ -16,19 +15,13 @@ public sealed class DisplaySettingsController : ControllerBase
 {
     private readonly IAuthRepository _authRepo;
     private readonly ILiveDisplayStreamHub _streamHub;
-    private readonly LiveDisplayOptions _options;
-    private readonly TimeProvider _timeProvider;
 
     public DisplaySettingsController(
         IAuthRepository authRepo,
-        ILiveDisplayStreamHub streamHub,
-        IOptions<LiveDisplayOptions> options,
-        TimeProvider? timeProvider = null)
+        ILiveDisplayStreamHub streamHub)
     {
         _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
         _streamHub = streamHub ?? throw new ArgumentNullException(nameof(streamHub));
-        _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
-        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     [HttpGet]
@@ -38,8 +31,7 @@ public sealed class DisplaySettingsController : ControllerBase
         CancellationToken cancellationToken)
     {
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
-        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
-        if (_options.IsAuthRequired(nowUtc) && principal is null)
+        if (principal is null)
         {
             Response.Headers.CacheControl = "private, no-store";
             return Unauthorized(new { ok = false, error = "Authentication required." });
@@ -47,14 +39,16 @@ public sealed class DisplaySettingsController : ControllerBase
 
         Response.Headers.CacheControl = "private, no-store";
 
-        var resolvedZoneId = principal?.IsDevice == true ? principal.DeviceZoneId : zoneId;
-        var resolvedLocationId = principal?.IsDevice == true ? principal.DeviceLocationId : locationId;
+        var resolvedZoneId = principal.IsDevice ? principal.DeviceZoneId : zoneId;
+        var resolvedLocationId = principal.IsDevice ? principal.DeviceLocationId : locationId;
 
-        if (principal is not null && !principal.IsDevice && resolvedZoneId.HasValue && !principal.CanViewZone(resolvedZoneId.Value))
+        if (!principal.IsDevice && resolvedZoneId.HasValue && !principal.CanViewZone(resolvedZoneId.Value))
         {
             return NotFound(new { ok = false, error = "Unknown zone." });
         }
 
+        if (!principal.IsDevice && resolvedLocationId is int loc && !CanRead(principal, "LOCATION", loc))
+            return NotFound();
         var record = await _authRepo.GetEffectiveDisplaySettingsAsync(resolvedZoneId, resolvedLocationId, cancellationToken);
         if (record is null)
         {
@@ -87,11 +81,11 @@ public sealed class DisplaySettingsController : ControllerBase
 
         if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager, RoleNames.Auditor, RoleNames.TreasuryAdmin))
         {
-            return Forbid();
+            return StatusCode(403);
         }
 
         var all = await _authRepo.GetAllDisplaySettingsAsync(cancellationToken);
-        var items = all.Select(r =>
+        var items = all.Where(r => CanRead(principal, r.ScopeType, r.ScopeId)).Select(r =>
         {
             using var doc = JsonDocument.Parse(r.ConfigJson);
             return new
@@ -107,6 +101,39 @@ public sealed class DisplaySettingsController : ControllerBase
         }).ToArray();
 
         return Ok(new { ok = true, settings = items });
+    }
+
+    private static bool CanRead(PpsPrincipal p, string scope, int id) =>
+        !p.IsDevice && (p.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor)
+        || p.HasGlobalScope || scope == "GLOBAL" || (scope == "ZONE" && p.AllowedZoneIds.Contains(id))
+        || (scope == "LOCATION" && p.AllowedLocationIds.Contains(id)));
+
+    [HttpGet("history")]
+    public async Task<IActionResult> History(string scopeType, int scopeId, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var p = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (p is null || !p.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager,
+            RoleNames.Auditor, RoleNames.TreasuryAdmin) || !CanRead(p, scopeType, scopeId)) return StatusCode(403);
+        var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{scopeType}:{scopeId}");
+        return Ok(new { history = rows.Where(r => r.EntityId == $"{scopeType}:{scopeId}")
+            .Select(r => new { r.AuditId, r.OccurredAtUtc, r.ActorUsername, r.BeforeJson, r.AfterJson }) });
+    }
+
+    public record RestoreRequest(string ScopeType, int ScopeId, long AuditId);
+
+    [HttpPost("restore")]
+    public async Task<IActionResult> Restore(RestoreRequest request, CancellationToken cancellationToken)
+    {
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || !principal.CanEditDisplaySettings(request.ScopeType, request.ScopeId))
+            return StatusCode(403);
+        var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{request.ScopeType}:{request.ScopeId}");
+        var target = rows.FirstOrDefault(r => r.AuditId == request.AuditId &&
+            r.EntityId == $"{request.ScopeType}:{request.ScopeId}");
+        if (target?.BeforeJson is null) return NotFound();
+        return await Upsert(new(request.ScopeType, request.ScopeId,
+            JsonSerializer.Deserialize<JsonElement>(target.BeforeJson)), cancellationToken);
     }
 
     [HttpPut]
@@ -127,9 +154,11 @@ public sealed class DisplaySettingsController : ControllerBase
         }
 
         var scopeType = request.ScopeType.Trim().ToUpperInvariant();
+        if (scopeType == "GLOBAL" ? request.ScopeId != 0 :
+            scopeType is not ("ZONE" or "LOCATION") || request.ScopeId < 1) return BadRequest();
         if (!principal.CanEditDisplaySettings(scopeType, request.ScopeId))
         {
-            return Forbid();
+            return StatusCode(403);
         }
 
         if (!AuthCookieHelper.TryParseIfMatchRowVersion(HttpContext, out var expectedRowVersion))
@@ -138,7 +167,13 @@ public sealed class DisplaySettingsController : ControllerBase
         }
 
         var configJson = JsonSerializer.Serialize(request.Config);
-        var revision = $"sql-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+        if (Request.Headers.ContainsKey("If-Match") && Request.Headers.ContainsKey("If-None-Match"))
+            return BadRequest(new { error = "Use just one revision precondition." });
+        if (expectedRowVersion is null && Request.Headers.IfNoneMatch != "*")
+            return StatusCode(428, new { error = "Supply If-Match to edit or If-None-Match: * to create." });
+        var error = DisplayConfiguration.Validate(configJson, scopeType == "GLOBAL");
+        if (error is not null) return BadRequest(new { error });
+        var revision = $"sql-{Guid.NewGuid():N}";
 
         var (statusCode, message, saved) = await _authRepo.UpsertDisplaySettingsAsync(
             scopeType,

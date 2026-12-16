@@ -231,7 +231,10 @@ public sealed record DeviceSummary(
     DateTime PairedAtUtc,
     DateTime? LastSeenAtUtc,
     string? LastIp,
-    bool IsStale);
+    bool IsStale,
+    string? AppliedRevision = null,
+    string? AppVersion = null,
+    DateTime? HeartbeatAtUtc = null);
 
 public sealed record AuditLogEntry(
     long AuditId,

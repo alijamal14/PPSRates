@@ -154,6 +154,19 @@ public sealed class DevicePairingController : ControllerBase
         return Ok(new { ok = true, device });
     }
 
+    public record Heartbeat(string Revision, string Version);
+
+    [HttpPost("heartbeat")]
+    public async Task<IActionResult> ReportHeartbeat(Heartbeat heartbeat, CancellationToken cancellationToken)
+    {
+        var p = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (p?.IsDevice != true || p.DeviceId is not Guid deviceId) return Unauthorized();
+        if (string.IsNullOrWhiteSpace(heartbeat.Revision) || heartbeat.Revision.Length > 48 ||
+            string.IsNullOrWhiteSpace(heartbeat.Version) || heartbeat.Version.Length > 80) return BadRequest();
+        return await _authRepo.RecordHeartbeatAsync(deviceId, heartbeat.Revision, heartbeat.Version, cancellationToken)
+            ? NoContent() : Unauthorized();
+    }
+
     [HttpGet]
     public async Task<IActionResult> GetDevices(CancellationToken cancellationToken)
     {
