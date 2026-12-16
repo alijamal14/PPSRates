@@ -120,6 +120,83 @@ public sealed class LiveRatesTests
         Assert.Contains("YOUR_SQL_SERVER", ex.Message);
     }
 
+    [Fact]
+    public async Task SqlLiveRatesRepository_ExecutesNewZoneStoredProcedures_WithExpectedParameters()
+    {
+        var zonesCmd = new FakeDbCommand(
+            columns: ["ZoneID", "ZoneName"],
+            rows: [[1, "PCE-PUNJAB-ZONE"], [2, "PCE-SINDH-ZONE "]]);
+        var repoZones = new SqlLiveRatesRepository(
+            new FakeConnectionFactory(zonesCmd),
+            Options.Create(new LiveRatesDatabaseOptions()));
+        var zones = await repoZones.GetZonesAsync();
+        Assert.Equal("GetZones", zonesCmd.CommandText);
+        Assert.Equal(CommandType.StoredProcedure, zonesCmd.CommandType);
+        Assert.Equal(2, zones.Count);
+        Assert.Equal(1, zones[0].ZoneId);
+        Assert.Equal("PCE-PUNJAB-ZONE", zones[0].ZoneName);
+        Assert.Equal("PCE-SINDH-ZONE", zones[1].ZoneName);
+
+        var ratesCmd = new FakeDbCommand(
+            columns: ["JsonLiveRates"],
+            rows: [["[{\"SYMBOL\":\"PKR\",\"BID\":276.1}]"]]);
+        var repoRates = new SqlLiveRatesRepository(
+            new FakeConnectionFactory(ratesCmd),
+            Options.Create(new LiveRatesDatabaseOptions()));
+        var zoneRates = await repoRates.GetLiveRatesByZoneAsync(2);
+        Assert.Equal("GetLiveRatesByZoneid", ratesCmd.CommandText);
+        Assert.Equal(CommandType.StoredProcedure, ratesCmd.CommandType);
+        Assert.Single(ratesCmd.Parameters);
+        Assert.Equal("@ZoneId", ((DbParameter)ratesCmd.Parameters[0]!).ParameterName);
+        Assert.Equal(2, ((DbParameter)ratesCmd.Parameters[0]!).Value);
+        Assert.Single(zoneRates);
+
+        var settingsCmd = new FakeDbCommand(
+            columns: ["ZoneSettings"],
+            rows: [["{\"BIDAED\":3.6725}"]]);
+        var repoSettings = new SqlLiveRatesRepository(
+            new FakeConnectionFactory(settingsCmd),
+            Options.Create(new LiveRatesDatabaseOptions()));
+        var settingsJson = await repoSettings.GetZoneSettingsJsonAsync(1);
+        Assert.Equal("GetZoneSettingsByZoneid", settingsCmd.CommandText);
+        Assert.Equal("@ZoneId", ((DbParameter)settingsCmd.Parameters[0]!).ParameterName);
+        Assert.Equal(1, ((DbParameter)settingsCmd.Parameters[0]!).Value);
+        Assert.Equal("{\"BIDAED\":3.6725}", settingsJson);
+
+        var updateCmd = new FakeDbCommand(columns: [], rows: []);
+        var writeFactory = new FakeWriteTrackingConnectionFactory(updateCmd);
+        var repoUpdate = new SqlLiveRatesRepository(
+            writeFactory,
+            Options.Create(new LiveRatesDatabaseOptions()));
+        await repoUpdate.UpdateZoneSettingsJsonAsync(1, "{\"BIDAED\":3.68}");
+        Assert.True(writeFactory.UsedWriteConnection);
+        Assert.Equal("UpdateSettingsByZoneid", updateCmd.CommandText);
+        Assert.Equal(CommandType.StoredProcedure, updateCmd.CommandType);
+        Assert.Equal(1, updateCmd.NonQueryCount);
+        Assert.Equal(2, updateCmd.Parameters.Count);
+        Assert.Equal("@ZoneId", ((DbParameter)updateCmd.Parameters[0]!).ParameterName);
+        Assert.Equal(1, ((DbParameter)updateCmd.Parameters[0]!).Value);
+        Assert.Equal("@ZoneSettings", ((DbParameter)updateCmd.Parameters[1]!).ParameterName);
+        Assert.Equal("{\"BIDAED\":3.68}", ((DbParameter)updateCmd.Parameters[1]!).Value);
+    }
+
+    [Fact]
+    public async Task SqlConnectionFactory_CreateOpenWriteConnectionAsync_ValidatesPlaceholderWhenWriteStringAbsent()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:LiveRatesDb"] =
+                    "Server=YOUR_SQL_SERVER;Database=DBRatesLiveApi;ApplicationIntent=ReadOnly;"
+            })
+            .Build();
+
+        var factory = new SqlConnectionFactory(config);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => factory.CreateOpenWriteConnectionAsync());
+        Assert.Contains("YOUR_SQL_SERVER", ex.Message);
+    }
+
     private sealed class StubLiveRatesRepository : ILiveRatesRepository
     {
         public IReadOnlyDictionary<string, string?>? LastParameters { get; private set; }
@@ -135,6 +212,19 @@ public sealed class LiveRatesTests
             ];
             return Task.FromResult(data);
         }
+
+        public Task<IReadOnlyList<LiveExchangeRates.Models.Display.ZoneInfo>> GetZonesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<LiveExchangeRates.Models.Display.ZoneInfo>>(
+                [new LiveExchangeRates.Models.Display.ZoneInfo(1, "PCE-PUNJAB-ZONE")]);
+
+        public Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> GetLiveRatesByZoneAsync(int zoneId, CancellationToken cancellationToken = default) =>
+            GetLiveRatesAsync(null, cancellationToken);
+
+        public Task<string?> GetZoneSettingsJsonAsync(int zoneId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<string?>(null);
+
+        public Task UpdateZoneSettingsJsonAsync(int zoneId, string zoneSettingsJson, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class StubLiveRatesService : ILiveRatesService
@@ -158,6 +248,20 @@ public sealed class LiveRatesTests
     {
         public Task<DbConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult<DbConnection>(new FakeDbConnection(command));
+    }
+
+    private sealed class FakeWriteTrackingConnectionFactory(FakeDbCommand command) : ISqlConnectionFactory
+    {
+        public bool UsedWriteConnection { get; private set; }
+
+        public Task<DbConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<DbConnection>(new FakeDbConnection(command));
+
+        public Task<DbConnection> CreateOpenWriteConnectionAsync(CancellationToken cancellationToken = default)
+        {
+            UsedWriteConnection = true;
+            return Task.FromResult<DbConnection>(new FakeDbConnection(command));
+        }
     }
 
     private sealed class FakeDbConnection(FakeDbCommand command) : DbConnection
@@ -191,8 +295,9 @@ public sealed class LiveRatesTests
         protected override DbParameterCollection DbParameterCollection => _parameters;
         protected override DbTransaction? DbTransaction { get; set; }
 
+        public int NonQueryCount { get; private set; }
         public override void Cancel() { }
-        public override int ExecuteNonQuery() => throw new NotSupportedException("Read-only only");
+        public override int ExecuteNonQuery() { NonQueryCount++; return 1; }
         public override object? ExecuteScalar() => throw new NotSupportedException("Read-only only");
         public override void Prepare() { }
         protected override DbParameter CreateDbParameter() => new FakeDbParameter();

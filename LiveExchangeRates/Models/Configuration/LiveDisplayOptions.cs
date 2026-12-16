@@ -39,4 +39,32 @@ public sealed class LiveDisplayOptions
 
     /// <summary>Shared secret required in X-Config-Notify-Key for POST /api/v1/LiveRates/display/config-ping (empty disables endpoint).</summary>
     public string ConfigNotifyKey { get; set; } = string.Empty;
+
+    /// <summary>How often the background worker refreshes the zone catalog via GetZones (seconds).</summary>
+    public int ZonesRefreshIntervalSeconds { get; set; } = 300;
+
+    /// <summary>Shared secret required in X-Zone-Settings-Key for zone settings GET/PUT endpoints (empty disables endpoints).</summary>
+    public string ZoneSettingsAdminKey { get; set; } = string.Empty;
+
+    /// <summary>Enforces authenticated session or paired device cookie on /display endpoints.</summary>
+    public bool RequireAuth { get; set; }
+
+    /// <summary>Hard-coded rollout deadline after which auth is automatically enforced even if RequireAuth is false.</summary>
+    public DateTime RequireAuthEnforceAfterUtc { get; set; } = new(2027, 1, 15, 0, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>Sliding idle expiration window (hours) for human sessions.</summary>
+    public int SessionIdleHours { get; set; } = 8;
+
+    /// <summary>Absolute maximum lifetime (hours) for human sessions.</summary>
+    public int SessionAbsoluteHours { get; set; } = 12;
+
+    /// <summary>Threshold (minutes) after which a paired TV with no check-in is flagged offline in admin.</summary>
+    public int DeviceStaleAlertMinutes { get; set; } = 10;
+
+    /// <summary>Optional key for encrypting TOTP secrets at rest (falls back to ZoneSettingsAdminKey hash when unset).</summary>
+    public string TotpEncryptionKey { get; set; } = string.Empty;
+
+    /// <summary>Returns true if anonymous live-display access must be rejected at the current UTC time.</summary>
+    public bool IsAuthRequired(DateTime nowUtc) =>
+        RequireAuth || nowUtc >= RequireAuthEnforceAfterUtc;
 }

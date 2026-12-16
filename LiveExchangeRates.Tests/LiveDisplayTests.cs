@@ -148,7 +148,7 @@ public sealed class LiveDisplayTests
         Assert.False(env503.Success);
         Assert.True(env503.Stale);
         Assert.Empty(env503.Rates);
-        Assert.Equal("no-store", controller503.Response.Headers.CacheControl.ToString());
+        Assert.Equal("private, no-store", controller503.Response.Headers.CacheControl.ToString());
         Assert.Equal("https://pakistancurrency.com", controller503.Response.Headers.AccessControlAllowOrigin.ToString());
     }
 
@@ -285,6 +285,259 @@ public sealed class LiveDisplayTests
         Assert.Equal(276.420000m, pkrPts[1][1].GetDecimal());
     }
 
+    [Fact]
+    public async Task MultiZone_SnapshotStore_StreamHub_AndController_IsolateZones_AndReturn404ForUnknown()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 15, 9, 0, 0, TimeSpan.Zero));
+        var opts = Options.Create(new LiveDisplayOptions { EdgeCacheSeconds = 2 });
+        var hub = new LiveDisplayStreamHub(opts, clock);
+
+        Assert.True(hub.TrySubscribe(1, out var subZ1, out var readerZ1));
+        Assert.True(hub.TrySubscribe(2, out var subZ2, out var readerZ2));
+        Assert.True(hub.TrySubscribe(null, out var subDefault, out var readerDefault));
+
+        var repo = new MutableLiveRatesRepository(SampleJsonLiveRates)
+        {
+            Zones = [new ZoneInfo(1, "PCE-PUNJAB-ZONE"), new ZoneInfo(2, "PCE-SINDH-ZONE")]
+        };
+        repo.ZoneJsonById[1] = SampleJsonLiveRates;
+        repo.ZoneJsonById[2] = SampleJsonLiveRates.Replace("276.170900", "278.900000");
+
+        var store = CreateStore(repo, clock, opts, hub);
+        var zones = await store.RefreshZonesAsync();
+        Assert.Equal(2, zones.Count);
+
+        await store.RefreshZoneAsync(1);
+        await store.RefreshZoneAsync(2);
+
+        // Zone 1 subscriber received only zone 1 rates; zone 2 subscriber received only zone 2 rates; default received neither
+        Assert.True(readerZ1.TryRead(out var z1Frame));
+        Assert.Contains("276.1709", z1Frame);
+        Assert.False(readerZ1.TryRead(out _));
+
+        Assert.True(readerZ2.TryRead(out var z2Frame));
+        Assert.Contains("278.90", z2Frame);
+        Assert.False(readerZ2.TryRead(out _));
+
+        Assert.False(readerDefault.TryRead(out _));
+
+        // Config broadcast reaches all subscribers across all zones
+        Assert.Equal(3, hub.BroadcastConfigChanged("r2-zones", "2026-12-15T09:00:00Z"));
+        Assert.True(readerZ1.TryRead(out _));
+        Assert.True(readerZ2.TryRead(out _));
+        Assert.True(readerDefault.TryRead(out _));
+
+        var env = new FakeHostEnvironment("Production");
+        var ctrl = new LiveDisplayController(store, opts, env, clock, hub)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+
+        // GET /zones
+        var zonesRes = Assert.IsType<OkObjectResult>(await ctrl.GetZones(CancellationToken.None));
+        var zonesEnvelope = Assert.IsType<ZoneListEnvelope>(zonesRes.Value);
+        Assert.Equal(2, zonesEnvelope.Zones.Count);
+
+        // GET /zones/2
+        var z2Res = Assert.IsType<FileContentResult>(await ctrl.GetZoneDisplayRates(2, CancellationToken.None));
+        using var z2Doc = JsonDocument.Parse(z2Res.FileContents);
+        Assert.Equal(278.90m, z2Doc.RootElement.GetProperty("rates")[0].GetProperty("bid").GetDecimal());
+
+        // GET /zones/2/history
+        var histRes = Assert.IsType<FileContentResult>(await ctrl.GetZoneDisplayHistory(2, CancellationToken.None));
+        using var histDoc = JsonDocument.Parse(histRes.FileContents);
+        Assert.Equal(278.90m, histDoc.RootElement.GetProperty("points").GetProperty("PKR")[0][1].GetDecimal());
+
+        // Unknown zone -> 404
+        var notFound = await ctrl.GetZoneDisplayRates(999, CancellationToken.None);
+        Assert.IsType<NotFoundObjectResult>(notFound);
+
+        hub.Unsubscribe(subZ1);
+        hub.Unsubscribe(subZ2);
+        hub.Unsubscribe(subDefault);
+    }
+
+    [Fact]
+    public async Task ZoneSettingsController_EnforcesAuth_PreservesSqlJsonSchema_AndRefreshesZoneSnapshot()
+    {
+        const string sqlZoneSettings =
+            """{"BIDAED":3.672500,"ASKAED":3.635000,"BIDPKR":76.100000,"ASKPKR":76.300000,"TTRATE":286.000000,"RateSettings":{"RateSettings":[{"Symbol":"PKR","Commission":0.000000,"BIDMargin":-2.470000,"ASKMargin":-2.910000,"TTCommission":0.000000},{"Symbol":"EUR ","Commission":0.003500,"BIDMargin":-1.450000,"ASKMargin":2.640000,"TTCommission":1.900000}]}}""";
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 15, 10, 0, 0, TimeSpan.Zero));
+        var displayOpts = Options.Create(new LiveDisplayOptions { ZoneSettingsAdminKey = "zone-secret-999" });
+        var dbOpts = Options.Create(new LiveRatesDatabaseOptions { DefaultZoneId = 1 });
+
+        var repo = new MutableLiveRatesRepository(SampleJsonLiveRates);
+        repo.ZoneSettingsById[1] = sqlZoneSettings;
+        var store = CreateStore(repo, clock, displayOpts);
+
+        // Unauthorized when key missing or wrong
+        var unauthCtrl = new ZoneSettingsController(repo, store, displayOpts, dbOpts)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        Assert.IsType<UnauthorizedObjectResult>(await unauthCtrl.GetZoneSettings(1, CancellationToken.None));
+
+        // Empty configured key must also deny
+        var disabledCtrl = new ZoneSettingsController(
+            repo,
+            store,
+            Options.Create(new LiveDisplayOptions { ZoneSettingsAdminKey = "" }),
+            dbOpts)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        Assert.IsType<UnauthorizedObjectResult>(await disabledCtrl.GetZoneSettings(1, CancellationToken.None));
+
+        // Authorized GET
+        var authCtrl = new ZoneSettingsController(repo, store, displayOpts, dbOpts)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        authCtrl.HttpContext.Request.Headers["X-Zone-Settings-Key"] = "zone-secret-999";
+        var getRes = Assert.IsType<OkObjectResult>(await authCtrl.GetZoneSettings(1, CancellationToken.None));
+        var getJson = JsonSerializer.Serialize(getRes.Value);
+        Assert.Contains("\"BIDAED\":3.672500", getJson);
+        Assert.Contains("\"EUR \"", getJson);
+        Assert.Contains("\"BIDMargin\":-1.450000", getJson);
+
+        // Invalid PUT -> 400
+        var invalidDoc = new ZoneSettingsDocument { BidAed = 3.67m, RateSettings = new ZoneRateSettingsContainer { RateSettings = [] } };
+        Assert.IsType<BadRequestObjectResult>(await authCtrl.UpdateZoneSettings(1, invalidDoc, CancellationToken.None));
+
+        // Valid PUT -> preserves exact SQL JSON keys + trailing space, serializes flat RateSettings array for SQL SP, refreshes zone 1
+        var updatedDoc = JsonSerializer.Deserialize<ZoneSettingsDocument>(sqlZoneSettings, ZoneSettingsJson.SerializerOptions)!;
+        updatedDoc.TtRate = 287.50m;
+        repo.ZoneJsonById[1] = SampleJsonLiveRates.Replace("277.250000", "287.500000");
+
+        var putRes = Assert.IsType<OkObjectResult>(await authCtrl.UpdateZoneSettings(1, updatedDoc, CancellationToken.None));
+        Assert.NotNull(putRes.Value);
+        Assert.NotNull(repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"BIDAED\":3.672500", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"ASKAED\":3.635000", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"TTRATE\":287.50", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"RateSettings\":[", repo.LastUpdatedSettingsJson);
+        Assert.DoesNotContain("\"RateSettings\":{\"RateSettings\":[", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"Symbol\":\"EUR \"", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"BIDMargin\":-1.450000", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"ASKMargin\":2.640000", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"TTCommission\":1.900000", repo.LastUpdatedSettingsJson);
+
+        var refreshedSnapshot = store.PeekZoneSnapshot(1);
+        Assert.NotNull(refreshedSnapshot);
+        Assert.Equal(287.500000m, refreshedSnapshot.Envelope.Rates[0].TtRate);
+    }
+
+    [Fact]
+    public async Task ZoneSettingsController_ReadsFlatSqlArray_AndAcceptsBothFlatAndNestedPutPayloads()
+    {
+        const string flatSqlJson =
+            """{"BIDAED":3.672500,"ASKAED":3.635000,"BIDPKR":76.100000,"ASKPKR":76.300000,"TTRATE":286.000000,"RateSettings":[{"Symbol":"USD","Commission":0.000000,"BIDMargin":-2.470000,"ASKMargin":-2.910000,"TTCommission":0.000000},{"Symbol":"EUR ","Commission":0.003500,"BIDMargin":-1.450000,"ASKMargin":2.640000,"TTCommission":1.900000}]}""";
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 16, 10, 0, 0, TimeSpan.Zero));
+        var displayOpts = Options.Create(new LiveDisplayOptions { ZoneSettingsAdminKey = "zone-secret-999" });
+        var dbOpts = Options.Create(new LiveRatesDatabaseOptions { DefaultZoneId = 1 });
+
+        var repo = new MutableLiveRatesRepository(SampleJsonLiveRates);
+        repo.ZoneSettingsById[1] = flatSqlJson;
+        var store = CreateStore(repo, clock, displayOpts);
+
+        var ctrl = new ZoneSettingsController(repo, store, displayOpts, dbOpts)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        ctrl.HttpContext.Request.Headers["X-Zone-Settings-Key"] = "zone-secret-999";
+
+        // GET returns nested RateSettings.RateSettings envelope while reading flat SQL array
+        var getRes = Assert.IsType<OkObjectResult>(await ctrl.GetZoneSettings(1, CancellationToken.None));
+        var getJson = JsonSerializer.Serialize(getRes.Value);
+        Assert.Contains("\"BIDAED\":3.672500", getJson);
+        Assert.Contains("\"ASKAED\":3.635000", getJson);
+        Assert.Contains("\"RateSettings\":{\"RateSettings\":[", getJson);
+        Assert.Contains("\"Symbol\":\"EUR \"", getJson);
+
+        // Flat payload deserializes identically and persists flat array to SQL
+        var flatDoc = JsonSerializer.Deserialize<ZoneSettingsDocument>(flatSqlJson, ZoneSettingsJson.SerializerOptions)!;
+        flatDoc.AskAed = 3.640000m;
+        var putRes = Assert.IsType<OkObjectResult>(await ctrl.UpdateZoneSettings(1, flatDoc, CancellationToken.None));
+        Assert.NotNull(putRes.Value);
+        Assert.NotNull(repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"ASKAED\":3.640000", repo.LastUpdatedSettingsJson);
+        Assert.Contains("\"RateSettings\":[", repo.LastUpdatedSettingsJson);
+        Assert.DoesNotContain("\"RateSettings\":{\"RateSettings\":[", repo.LastUpdatedSettingsJson);
+    }
+
+    [Fact]
+    public async Task ZoneSettingsController_EnforcesStrictValidation_CommissionBounds_SixDecimals_Duplicates_AndKnownZone()
+    {
+        const string validJson =
+            """{"BIDAED":3.672500,"ASKAED":3.635000,"BIDPKR":76.100000,"ASKPKR":76.300000,"TTRATE":286.000000,"RateSettings":{"RateSettings":[{"Symbol":"PKR","Commission":0.000000,"BIDMargin":-2.470000,"ASKMargin":-2.910000,"TTCommission":0.000000},{"Symbol":"EUR ","Commission":0.003500,"BIDMargin":-1.450000,"ASKMargin":2.640000,"TTCommission":1.900000}]}}""";
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 15, 11, 0, 0, TimeSpan.Zero));
+        var displayOpts = Options.Create(new LiveDisplayOptions { ZoneSettingsAdminKey = "zone-secret-999" });
+        var dbOpts = Options.Create(new LiveRatesDatabaseOptions { DefaultZoneId = 1 });
+
+        var repo = new MutableLiveRatesRepository(SampleJsonLiveRates);
+        var store = CreateStore(repo, clock, displayOpts);
+        var ctrl = new ZoneSettingsController(repo, store, displayOpts, dbOpts)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        ctrl.HttpContext.Request.Headers["X-Zone-Settings-Key"] = "zone-secret-999";
+
+        ZoneSettingsDocument CloneValid() =>
+            JsonSerializer.Deserialize<ZoneSettingsDocument>(validJson, ZoneSettingsJson.SerializerOptions)!;
+
+        // 1. Base rate <= 0 rejected
+        var zeroBase = CloneValid();
+        zeroBase.BidAed = 0m;
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, zeroBase, CancellationToken.None));
+
+        var negTt = CloneValid();
+        negTt.TtRate = -5m;
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, negTt, CancellationToken.None));
+
+        // 2. Commission / TTCommission outside [-20, 20] rejected
+        var highComm = CloneValid();
+        highComm.RateSettings.RateSettings[0].Commission = 20.000001m;
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, highComm, CancellationToken.None));
+
+        var lowTtComm = CloneValid();
+        lowTtComm.RateSettings.RateSettings[0].TtCommission = -20.5m;
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, lowTtComm, CancellationToken.None));
+
+        // 3. > 6 decimal places rejected
+        var sevenDecComm = CloneValid();
+        sevenDecComm.RateSettings.RateSettings[0].Commission = 0.1234567m;
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, sevenDecComm, CancellationToken.None));
+
+        var sevenDecBase = CloneValid();
+        sevenDecBase.BidAed = 3.6725001m;
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, sevenDecBase, CancellationToken.None));
+
+        // 4. Duplicate symbols rejected ("EUR" and "EUR ")
+        var dupSym = CloneValid();
+        dupSym.RateSettings.RateSettings.Add(new ZoneRateSettingItem
+        {
+            Symbol = "EUR",
+            Commission = 0m,
+            BidMargin = 0m,
+            AskMargin = 0m,
+            TtCommission = 0m
+        });
+        Assert.IsType<BadRequestObjectResult>(await ctrl.UpdateZoneSettings(1, dupSym, CancellationToken.None));
+
+        // 5. Unknown zone -> 404
+        Assert.IsType<NotFoundObjectResult>(await ctrl.UpdateZoneSettings(999, CloneValid(), CancellationToken.None));
+
+        // 6. Boundary values (-20, 20, and 6 decimal digits) -> 200 OK
+        var boundary = CloneValid();
+        boundary.RateSettings.RateSettings[0].Commission = -20m;
+        boundary.RateSettings.RateSettings[0].TtCommission = 20m;
+        boundary.RateSettings.RateSettings[1].Commission = 0.123456m;
+        Assert.IsType<OkObjectResult>(await ctrl.UpdateZoneSettings(1, boundary, CancellationToken.None));
+    }
+
     private static LiveDisplaySnapshotStore CreateStore(
         ILiveRatesRepository repo,
         TimeProvider clock,
@@ -305,6 +558,10 @@ public sealed class LiveDisplayTests
     private sealed class MutableLiveRatesRepository(string json) : ILiveRatesRepository
     {
         public string CurrentJson { get; set; } = json;
+        public IReadOnlyList<ZoneInfo> Zones { get; set; } = [new ZoneInfo(1, "PCE-PUNJAB-ZONE")];
+        public Dictionary<int, string> ZoneJsonById { get; } = new();
+        public Dictionary<int, string> ZoneSettingsById { get; } = new();
+        public string? LastUpdatedSettingsJson { get; private set; }
 
         public Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> GetLiveRatesAsync(
             IReadOnlyDictionary<string, string?>? parameters = null,
@@ -315,6 +572,34 @@ public sealed class LiveDisplayTests
                 new Dictionary<string, object?> { ["JsonLiveRates"] = CurrentJson }
             ];
             return Task.FromResult(data);
+        }
+
+        public Task<IReadOnlyList<ZoneInfo>> GetZonesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(Zones);
+
+        public Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> GetLiveRatesByZoneAsync(
+            int zoneId,
+            CancellationToken cancellationToken = default)
+        {
+            var payload = ZoneJsonById.TryGetValue(zoneId, out var zJson) ? zJson : CurrentJson;
+            IReadOnlyList<IReadOnlyDictionary<string, object?>> data =
+            [
+                new Dictionary<string, object?> { ["JsonLiveRates"] = payload }
+            ];
+            return Task.FromResult(data);
+        }
+
+        public Task<string?> GetZoneSettingsJsonAsync(int zoneId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(ZoneSettingsById.TryGetValue(zoneId, out var s) ? s : null);
+
+        public Task UpdateZoneSettingsJsonAsync(
+            int zoneId,
+            string zoneSettingsJson,
+            CancellationToken cancellationToken = default)
+        {
+            LastUpdatedSettingsJson = zoneSettingsJson;
+            ZoneSettingsById[zoneId] = zoneSettingsJson;
+            return Task.CompletedTask;
         }
     }
 
@@ -339,6 +624,23 @@ public sealed class LiveDisplayTests
             ];
             return Task.FromResult(data);
         }
+
+        public Task<IReadOnlyList<ZoneInfo>> GetZonesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<ZoneInfo>>([new ZoneInfo(1, "PCE-PUNJAB-ZONE")]);
+
+        public Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> GetLiveRatesByZoneAsync(
+            int zoneId,
+            CancellationToken cancellationToken = default) =>
+            GetLiveRatesAsync(null, cancellationToken);
+
+        public Task<string?> GetZoneSettingsJsonAsync(int zoneId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<string?>(null);
+
+        public Task UpdateZoneSettingsJsonAsync(
+            int zoneId,
+            string zoneSettingsJson,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider

@@ -4,6 +4,7 @@ using LiveExchangeRates.Middleware;
 using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Repositories.Implementations;
 using LiveExchangeRates.Repositories.Interfaces;
+using LiveExchangeRates.Services.Auth;
 using LiveExchangeRates.Services.Implementations;
 using LiveExchangeRates.Services.Interfaces;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -62,8 +63,11 @@ builder.Services.AddOpenApi();
 // Data layer (Repository Pattern)
 builder.Services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 builder.Services.AddScoped<ILiveRatesRepository, SqlLiveRatesRepository>();
+builder.Services.AddScoped<IAuthRepository, SqlAuthRepository>();
 
-// Business logic layer (Services + Singleton Display Snapshot Poller & SSE Hub)
+// Auth & business logic layer
+builder.Services.AddSingleton<TotpService>();
+builder.Services.AddSingleton<IRevocationEpochTracker, RevocationEpochTracker>();
 builder.Services.AddScoped<ILiveRatesService, LiveRatesService>();
 builder.Services.AddSingleton<ILiveDisplayStreamHub, LiveDisplayStreamHub>();
 builder.Services.AddSingleton<ILiveDisplaySnapshotStore, LiveDisplaySnapshotStore>();
@@ -125,6 +129,7 @@ else if (!displayOptions.DisableHttpsRedirection)
     app.UseHttpsRedirection();
 }
 
+app.UseMiddleware<PpsAuthMiddleware>();
 app.UseAuthorization();
 
 app.MapControllers();
@@ -142,6 +147,19 @@ app.MapGet("/health", (ILiveDisplaySnapshotStore store, ILiveDisplayStreamHub st
 
     var ageSeconds = Math.Max(0, (nowUtc - snapshot.FetchedAtUtc).TotalSeconds);
     var healthy = ageSeconds <= Math.Max(5, displayOptions.HardExpireAfterSeconds) && snapshot.Envelope.Rates.Count > 0;
+    var zoneHealth = store.PeekZones().Select(z =>
+    {
+        var zs = store.PeekZoneSnapshot(z.ZoneId);
+        return new
+        {
+            zoneId = z.ZoneId,
+            zoneName = z.ZoneName,
+            rateCount = zs?.Envelope.Rates.Count ?? 0,
+            ageSeconds = zs is null ? (double?)null : Math.Round(Math.Max(0, (nowUtc - zs.FetchedAtUtc).TotalSeconds), 1),
+            lastError = store.GetZoneLastError(z.ZoneId)
+        };
+    }).ToArray();
+
     return Results.Json(
         new
         {
@@ -151,6 +169,7 @@ app.MapGet("/health", (ILiveDisplaySnapshotStore store, ILiveDisplayStreamHub st
             ageSeconds = Math.Round(ageSeconds, 1),
             rateCount = snapshot.Envelope.Rates.Count,
             activeStreams = streamHub.ActiveSubscriberCount,
+            zones = zoneHealth,
             lastError = store.LastError,
             serverTimeUtc = nowUtc
         },

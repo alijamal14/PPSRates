@@ -1,0 +1,115 @@
+using LiveExchangeRates.Models.Auth;
+
+namespace LiveExchangeRates.Repositories.Interfaces;
+
+public interface IAuthRepository
+{
+    Task<UserAuthRecord?> GetUserByUsernameAsync(string username, CancellationToken cancellationToken = default);
+    Task<UserAuthRecord?> GetUserByIdAsync(Guid loginGuid, CancellationToken cancellationToken = default);
+    Task RecordLoginFailureAsync(Guid loginGuid, int failedCount, DateTime? lockoutEndUtc, CancellationToken cancellationToken = default);
+    Task ResetLoginFailuresAndTouchAsync(Guid loginGuid, CancellationToken cancellationToken = default);
+
+    Task<Guid> CreateSessionAsync(
+        Guid loginGuid,
+        byte[] tokenHash,
+        string csrfToken,
+        Guid securityStamp,
+        DateTime expiresAtUtc,
+        DateTime absoluteExpiresAtUtc,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken cancellationToken = default);
+
+    Task<SessionValidationResult?> ValidateAndTouchSessionAsync(
+        byte[] tokenHash,
+        DateTime slidingExpiresAtUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> IsPrincipalActiveAsync(PpsPrincipal principal, CancellationToken cancellationToken = default);
+    Task RevokeSessionAsync(byte[] tokenHash, CancellationToken cancellationToken = default);
+    Task<long> RevokeAllUserSessionsAsync(Guid loginGuid, CancellationToken cancellationToken = default);
+
+    Task UpdatePasswordHashAsync(Guid loginGuid, string passwordHashV2, bool rotateSecurityStamp, CancellationToken cancellationToken = default);
+    Task SavePendingTotpSecretAsync(Guid loginGuid, string totpSecretEnc, CancellationToken cancellationToken = default);
+    Task EnableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default);
+
+    Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default);
+    Task<long> IncrementRevocationEpochAsync(CancellationToken cancellationToken = default);
+
+    // Device pairing & device auth
+    Task<(Guid PairingId, string Code, DateTime ExpiresAtUtc)> StartDevicePairingAsync(
+        string? requestedName,
+        Guid? existingDeviceId,
+        DateTime expiresAtUtc,
+        CancellationToken cancellationToken = default);
+
+    Task<(string Status, string? IssuedToken, DeviceAuthRecord? Device, DateTime? ExpiresAtUtc)> PollDevicePairingAsync(
+        Guid pairingId,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<DevicePairingSummary>> GetPendingPairingsAsync(CancellationToken cancellationToken = default);
+
+    Task<(bool Ok, string? Error, DeviceSummary? Device)> ApprovePairingAsync(
+        Guid pairingId,
+        ApprovePairingRequest request,
+        Guid approvedBy,
+        string approvedByUsername,
+        string plainToken,
+        byte[] tokenHash,
+        string? ipAddress,
+        CancellationToken cancellationToken = default);
+
+    Task<DeviceAuthRecord?> ValidateDeviceTokenAsync(byte[] tokenHash, string? ipAddress, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<DeviceSummary>> GetDevicesAsync(int staleAlertMinutes, CancellationToken cancellationToken = default);
+    Task<(bool Found, long NewEpoch)> RevokeDeviceAsync(Guid deviceId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
+
+    // Display settings in SQL
+    Task<DisplaySettingsRecord?> GetEffectiveDisplaySettingsAsync(int? zoneId, int? locationId, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<DisplaySettingsRecord>> GetAllDisplaySettingsAsync(CancellationToken cancellationToken = default);
+    Task<(int StatusCode, string Message, DisplaySettingsRecord? Record)> UpsertDisplaySettingsAsync(
+        string scopeType,
+        int scopeId,
+        string revision,
+        string configJson,
+        byte[]? expectedRowVersion,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default);
+
+    // Pricing concurrency & audited update
+    Task<byte[]?> GetZoneRowVersionAsync(int zoneId, CancellationToken cancellationToken = default);
+    Task<PricingUpdateResult> UpdateZonePricingAuditedAsync(
+        int zoneId,
+        string zoneSettingsFlatJson,
+        byte[]? expectedRowVersion,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        string? correlationId,
+        CancellationToken cancellationToken = default);
+
+    // Admin directory & audit
+    Task<IReadOnlyList<LocationSummary>> GetLocationsAsync(CancellationToken cancellationToken = default);
+    Task<LocationSummary> UpsertLocationAsync(UpsertLocationRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
+    Task<(bool Ok, string? Error)> AssignLocationZoneAsync(int locationId, AssignLocationZoneRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
+    Task<(bool Ok, string? Error)> RemoveLocationZoneAsync(int locationId, int zoneId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<AdminUserSummary>> GetUsersAsync(CancellationToken cancellationToken = default);
+    Task<(bool Ok, string? Error, AdminUserSummary? User)> CreateUserAsync(CreateUserRequest request, string passwordHashV2, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
+    Task<(bool Ok, string? Error)> UpdateUserRolesAndScopesAsync(Guid loginGuid, UpdateUserRolesScopesRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
+
+    Task WriteAuditAsync(
+        Guid? actorGuid,
+        string? actorUsername,
+        string action,
+        string entityType,
+        string entityId,
+        string? beforeJson,
+        string? afterJson,
+        string? ipAddress,
+        string? correlationId = null,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default);
+}

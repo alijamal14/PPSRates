@@ -1,0 +1,327 @@
+using System.Globalization;
+using LiveExchangeRates.Models.Auth;
+using LiveExchangeRates.Models.Configuration;
+using LiveExchangeRates.Repositories.Interfaces;
+using LiveExchangeRates.Services.Auth;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
+
+namespace LiveExchangeRates.Controllers;
+
+[ApiController]
+[Route("api/v1/auth")]
+[Produces("application/json")]
+public sealed class AuthController : ControllerBase
+{
+    private const int MaxFailedAttempts = 5;
+    private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(15);
+
+    private readonly IAuthRepository _authRepo;
+    private readonly TotpService _totpService;
+    private readonly IRevocationEpochTracker _epochTracker;
+    private readonly LiveDisplayOptions _options;
+    private readonly IHostEnvironment _environment;
+    private readonly TimeProvider _timeProvider;
+
+    public AuthController(
+        IAuthRepository authRepo,
+        TotpService totpService,
+        IRevocationEpochTracker epochTracker,
+        IOptions<LiveDisplayOptions> options,
+        IHostEnvironment environment,
+        TimeProvider? timeProvider = null)
+    {
+        _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
+        _totpService = totpService ?? throw new ArgumentNullException(nameof(totpService));
+        _epochTracker = epochTracker ?? throw new ArgumentNullException(nameof(epochTracker));
+        _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+        _environment = environment ?? throw new ArgumentNullException(nameof(environment));
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    [HttpPost("login")]
+    [EnableRateLimiting("LiveDisplayPolicy")]
+    public async Task<IActionResult> Login([FromBody] LoginRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+
+        if (request is null || string.IsNullOrWhiteSpace(request.Username) || string.IsNullOrEmpty(request.Password))
+        {
+            return BadRequest(new { ok = false, error = "Username and password are required." });
+        }
+
+        var username = request.Username.Trim();
+        var ip = AuthCookieHelper.GetClientIp(HttpContext);
+        var user = await _authRepo.GetUserByUsernameAsync(username, cancellationToken);
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+
+        if (user is null || user.Status != 1)
+        {
+            await _authRepo.WriteAuditAsync(null, username, "LOGIN_FAILED", "USER", username, null, "{\"reason\":\"unknown_or_disabled\"}", ip, null, cancellationToken);
+            return Unauthorized(new { ok = false, error = "Invalid username or password." });
+        }
+
+        if (user.LockoutEndUtc.HasValue && user.LockoutEndUtc.Value > nowUtc)
+        {
+            var retryMinutes = Math.Max(1, (int)Math.Ceiling((user.LockoutEndUtc.Value - nowUtc).TotalMinutes));
+            return StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                ok = false,
+                error = $"Account temporarily locked due to repeated failed attempts. Try again in {retryMinutes} minute(s)."
+            });
+        }
+
+        if (!PasswordHasher.Verify(request.Password, user.PasswordHashV2))
+        {
+            var nextFailed = user.FailedLoginCount + 1;
+            DateTime? lockoutUntil = nextFailed >= MaxFailedAttempts ? nowUtc.Add(LockoutDuration) : null;
+            await _authRepo.RecordLoginFailureAsync(user.LoginGuid, nextFailed, lockoutUntil, cancellationToken);
+            await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "LOGIN_FAILED", "USER", user.LoginGuid.ToString(), null, "{\"reason\":\"bad_password\"}", ip, null, cancellationToken);
+            return Unauthorized(new { ok = false, error = "Invalid username or password." });
+        }
+
+        if (user.TotpEnabled)
+        {
+            var secret = _totpService.UnprotectSecret(user.TotpSecretEnc);
+            if (secret is null || !TotpService.VerifyCode(secret, request.TotpCode, _timeProvider.GetUtcNow()))
+            {
+                if (string.IsNullOrWhiteSpace(request.TotpCode))
+                {
+                    return Unauthorized(new { ok = false, totpRequired = true, error = "Enter your 6-digit authenticator code." });
+                }
+
+                await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "LOGIN_FAILED", "USER", user.LoginGuid.ToString(), null, "{\"reason\":\"bad_totp\"}", ip, null, cancellationToken);
+                return Unauthorized(new { ok = false, totpRequired = true, error = "Invalid authenticator code." });
+            }
+        }
+
+        await _authRepo.ResetLoginFailuresAndTouchAsync(user.LoginGuid, cancellationToken);
+
+        var sessionToken = PasswordHasher.GenerateOpaqueToken(32);
+        var tokenHash = PasswordHasher.HashOpaqueToken(sessionToken);
+        var csrfToken = PasswordHasher.GenerateOpaqueToken(24);
+
+        var idleHours = Math.Clamp(_options.SessionIdleHours, 1, 24);
+        var absHours = Math.Clamp(_options.SessionAbsoluteHours, idleHours, 72);
+        var expiresAtUtc = nowUtc.AddHours(idleHours);
+        var absExpiresAtUtc = nowUtc.AddHours(absHours);
+
+        var userAgent = Request.Headers.UserAgent.FirstOrDefault();
+        var sessionId = await _authRepo.CreateSessionAsync(
+            user.LoginGuid,
+            tokenHash,
+            csrfToken,
+            user.SecurityStamp,
+            expiresAtUtc,
+            absExpiresAtUtc,
+            ip,
+            userAgent,
+            cancellationToken);
+
+        var cookieName = AuthCookieHelper.GetSessionCookieName(HttpContext, _environment);
+        Response.Cookies.Append(
+            cookieName,
+            sessionToken,
+            AuthCookieHelper.BuildAuthCookieOptions(HttpContext, _environment, new DateTimeOffset(expiresAtUtc, TimeSpan.Zero)));
+
+        await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "LOGIN_SUCCESS", "SESSION", sessionId.ToString(), null, null, ip, null, cancellationToken);
+
+        var totpEnrollmentRequired = !user.TotpEnabled &&
+            (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.TreasuryAdmin));
+
+        return Ok(new
+        {
+            ok = true,
+            csrfToken,
+            totpEnabled = user.TotpEnabled,
+            totpEnrollmentRequired,
+            principal = new
+            {
+                isDevice = false,
+                loginGuid = user.LoginGuid,
+                username = user.Username,
+                displayName = user.DisplayName,
+                roles = user.Roles.OrderBy(r => r).ToArray(),
+                scopes = user.Scopes,
+                hasGlobalScope = user.HasGlobalScope,
+                allowedZoneIds = user.AllowedZoneIds.OrderBy(z => z).ToArray(),
+                allowedLocationIds = user.AllowedLocationIds.OrderBy(l => l).ToArray()
+            }
+        });
+    }
+
+    [HttpPost("logout")]
+    public async Task<IActionResult> Logout(CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var token = AuthCookieHelper.ReadSessionToken(HttpContext);
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            await _authRepo.RevokeSessionAsync(PasswordHasher.HashOpaqueToken(token), cancellationToken);
+            var epoch = await _authRepo.GetRevocationEpochAsync(cancellationToken);
+            _epochTracker.NotifyLocalBump(epoch);
+        }
+
+        if (principal is not null && !principal.IsDevice)
+        {
+            await _authRepo.WriteAuditAsync(principal.LoginGuid, principal.Username, "LOGOUT", "SESSION", (principal.SessionId ?? Guid.Empty).ToString(), null, null, AuthCookieHelper.GetClientIp(HttpContext), null, cancellationToken);
+        }
+
+        Response.Cookies.Delete(AuthCookieHelper.SessionCookieProd, AuthCookieHelper.BuildClearCookieOptions(HttpContext, _environment));
+        Response.Cookies.Delete(AuthCookieHelper.SessionCookieDev, AuthCookieHelper.BuildClearCookieOptions(HttpContext, _environment));
+
+        return Ok(new { ok = true });
+    }
+
+    [HttpGet("me")]
+    public IActionResult GetMe()
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null)
+        {
+            return Unauthorized(new
+            {
+                ok = false,
+                error = "Not authenticated.",
+                authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime)
+            });
+        }
+
+        var totpEnrollmentRequired = !principal.IsDevice && !principal.TotpEnabled &&
+            principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin);
+
+        return Ok(new
+        {
+            ok = true,
+            authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
+            csrfToken = principal.CsrfToken,
+            totpEnabled = principal.TotpEnabled,
+            totpEnrollmentRequired,
+            principal = new
+            {
+                isDevice = principal.IsDevice,
+                loginGuid = principal.LoginGuid,
+                username = principal.Username,
+                displayName = principal.DisplayName,
+                deviceId = principal.DeviceId,
+                deviceName = principal.DeviceName,
+                deviceLocationId = principal.DeviceLocationId,
+                deviceZoneId = principal.DeviceZoneId,
+                deviceDisplayType = principal.DeviceDisplayType,
+                roles = principal.Roles.OrderBy(r => r).ToArray(),
+                scopes = principal.Scopes,
+                hasGlobalScope = principal.HasGlobalScope,
+                allowedZoneIds = principal.AllowedZoneIds.OrderBy(z => z).ToArray(),
+                allowedLocationIds = principal.AllowedLocationIds.OrderBy(l => l).ToArray()
+            }
+        });
+    }
+
+    [HttpPost("totp/setup")]
+    public async Task<IActionResult> SetupTotp(CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice || !principal.LoginGuid.HasValue)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+
+        var secret = _totpService.GenerateBase32Secret();
+        var protectedSecret = _totpService.ProtectSecret(secret);
+        await _authRepo.SavePendingTotpSecretAsync(principal.LoginGuid.Value, protectedSecret, cancellationToken);
+
+        var otpAuthUri = TotpService.BuildOtpAuthUri("Pakistan Currency Exchange", principal.Username ?? "user", secret);
+        return Ok(new { ok = true, secret, otpAuthUri });
+    }
+
+    [HttpPost("totp/confirm")]
+    public async Task<IActionResult> ConfirmTotp([FromBody] ConfirmTotpRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice || !principal.LoginGuid.HasValue)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+
+        var user = await _authRepo.GetUserByIdAsync(principal.LoginGuid.Value, cancellationToken);
+        if (user is null)
+        {
+            return Unauthorized(new { ok = false, error = "User not found." });
+        }
+
+        var secret = _totpService.UnprotectSecret(user.TotpSecretEnc);
+        if (secret is null || !TotpService.VerifyCode(secret, request?.Code, _timeProvider.GetUtcNow()))
+        {
+            return BadRequest(new { ok = false, error = "Invalid 6-digit authenticator code." });
+        }
+
+        await _authRepo.EnableTotpAsync(user.LoginGuid, cancellationToken);
+        await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "TOTP_ENABLED", "USER", user.LoginGuid.ToString(), null, null, AuthCookieHelper.GetClientIp(HttpContext), null, cancellationToken);
+
+        return Ok(new { ok = true, totpEnabled = true });
+    }
+
+    [HttpPost("password")]
+    public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice || !principal.LoginGuid.HasValue)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+
+        if (request is null || string.IsNullOrEmpty(request.CurrentPassword) || string.IsNullOrEmpty(request.NewPassword))
+        {
+            return BadRequest(new { ok = false, error = "Current and new passwords are required." });
+        }
+
+        if (request.NewPassword.Length < 10)
+        {
+            return BadRequest(new { ok = false, error = "New password must be at least 10 characters long." });
+        }
+
+        var user = await _authRepo.GetUserByIdAsync(principal.LoginGuid.Value, cancellationToken);
+        if (user is null || !PasswordHasher.Verify(request.CurrentPassword, user.PasswordHashV2))
+        {
+            return Unauthorized(new { ok = false, error = "Current password is incorrect." });
+        }
+
+        var newHash = PasswordHasher.Hash(request.NewPassword);
+        await _authRepo.UpdatePasswordHashAsync(user.LoginGuid, newHash, rotateSecurityStamp: true, cancellationToken);
+        var updatedUser = await _authRepo.GetUserByIdAsync(user.LoginGuid, cancellationToken);
+        if (updatedUser is not null)
+        {
+            var newToken = PasswordHasher.GenerateOpaqueToken(32);
+            var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+            var expiresAtUtc = nowUtc.AddHours(Math.Clamp(_options.SessionIdleHours, 1, 24));
+            await _authRepo.CreateSessionAsync(
+                updatedUser.LoginGuid,
+                PasswordHasher.HashOpaqueToken(newToken),
+                principal.CsrfToken ?? PasswordHasher.GenerateOpaqueToken(24),
+                updatedUser.SecurityStamp,
+                expiresAtUtc,
+                nowUtc.AddHours(Math.Clamp(_options.SessionAbsoluteHours, 1, 72)),
+                AuthCookieHelper.GetClientIp(HttpContext),
+                Request.Headers.UserAgent.FirstOrDefault(),
+                cancellationToken);
+
+            Response.Cookies.Append(
+                AuthCookieHelper.GetSessionCookieName(HttpContext, _environment),
+                newToken,
+                AuthCookieHelper.BuildAuthCookieOptions(HttpContext, _environment, new DateTimeOffset(expiresAtUtc, TimeSpan.Zero)));
+        }
+
+        await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "PASSWORD_CHANGED", "USER", user.LoginGuid.ToString(), null, null, AuthCookieHelper.GetClientIp(HttpContext), null, cancellationToken);
+        var epoch = await _authRepo.GetRevocationEpochAsync(cancellationToken);
+        _epochTracker.NotifyLocalBump(epoch);
+
+        return Ok(new { ok = true, message = "Password updated and other sessions revoked." });
+    }
+}

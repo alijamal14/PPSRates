@@ -1,6 +1,6 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Models.Display;
@@ -11,11 +11,20 @@ using Microsoft.Extensions.Options;
 namespace LiveExchangeRates.Services.Implementations;
 
 /// <summary>
-/// Singleton in-memory snapshot cache with single-flight SQL refresh (SemaphoreSlim) so concurrent
+/// Singleton in-memory snapshot cache with per-feed single-flight SQL refresh (SemaphoreSlim) so concurrent
 /// viewers never stampede SQL Server and stale errors never overwrite the last verified timestamp.
 /// </summary>
 public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 {
+    private sealed class FeedState
+    {
+        public SemaphoreSlim RefreshLock { get; } = new(1, 1);
+        public Dictionary<string, Queue<(long TsMs, decimal Bid, decimal Ask)>> History { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public volatile LiveDisplaySnapshot? Current;
+        public volatile byte[]? HistoryJsonBytes;
+        public volatile string? LastError;
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private const int MaxHistoryPointsPerSymbol = 120;
@@ -23,51 +32,151 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly LiveDisplayOptions _options;
+    private readonly LiveRatesDatabaseOptions _dbOptions;
     private readonly ILogger<LiveDisplaySnapshotStore> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly ILiveDisplayStreamHub? _streamHub;
-    private readonly SemaphoreSlim _refreshLock = new(1, 1);
-    private readonly Dictionary<string, Queue<(long TsMs, decimal Bid, decimal Ask)>> _history = new(StringComparer.OrdinalIgnoreCase);
 
-    private volatile LiveDisplaySnapshot? _current;
-    private volatile byte[]? _historyJsonBytes;
-    private volatile string? _lastError;
+    private readonly FeedState _defaultFeed = new();
+    private readonly ConcurrentDictionary<int, FeedState> _zoneFeeds = new();
+    private readonly SemaphoreSlim _zonesLock = new(1, 1);
+    private volatile IReadOnlyList<ZoneInfo> _zones = [];
+    private long _zonesFetchedAtTicks;
 
     public LiveDisplaySnapshotStore(
         IServiceScopeFactory scopeFactory,
         IOptions<LiveDisplayOptions> options,
         ILogger<LiveDisplaySnapshotStore> logger,
         TimeProvider? timeProvider = null,
-        ILiveDisplayStreamHub? streamHub = null)
+        ILiveDisplayStreamHub? streamHub = null,
+        IOptions<LiveRatesDatabaseOptions>? dbOptions = null)
     {
         _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _streamHub = streamHub;
+        _dbOptions = dbOptions?.Value ?? new LiveRatesDatabaseOptions();
     }
 
-    public string? LastError => _lastError;
+    public string? LastError => _defaultFeed.LastError;
 
-    public LiveDisplaySnapshot? PeekSnapshot() => _current;
+    public LiveDisplaySnapshot? PeekSnapshot() => _defaultFeed.Current;
 
-    public byte[]? PeekHistoryJsonBytes() => _historyJsonBytes;
+    public byte[]? PeekHistoryJsonBytes() => _defaultFeed.HistoryJsonBytes;
 
-    public async Task<LiveDisplaySnapshot?> GetSnapshotAsync(CancellationToken cancellationToken = default)
+    public IReadOnlyList<ZoneInfo> PeekZones() => _zones;
+
+    public DateTime? ZonesFetchedAtUtc
     {
-        var existing = _current;
+        get
+        {
+            var ticks = Interlocked.Read(ref _zonesFetchedAtTicks);
+            return ticks > 0 ? new DateTime(ticks, DateTimeKind.Utc) : null;
+        }
+    }
+
+    public bool IsKnownZone(int zoneId)
+    {
+        if (zoneId <= 0) return false;
+        var zones = _zones;
+        for (var i = 0; i < zones.Count; i++)
+        {
+            if (zones[i].ZoneId == zoneId) return true;
+        }
+        return false;
+    }
+
+    public async Task<IReadOnlyList<ZoneInfo>> GetZonesAsync(CancellationToken cancellationToken = default)
+    {
+        var existing = _zones;
+        if (existing.Count > 0)
+        {
+            return existing;
+        }
+
+        return await RefreshZonesAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<ZoneInfo>> RefreshZonesAsync(CancellationToken cancellationToken = default)
+    {
+        await _zonesLock.WaitAsync(cancellationToken);
+        try
+        {
+            var timeoutSeconds = Math.Clamp(_options.RefreshTimeoutSeconds, 1, 30);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var repository = scope.ServiceProvider.GetRequiredService<ILiveRatesRepository>();
+            var zones = await repository.GetZonesAsync(timeoutCts.Token);
+
+            _zones = zones;
+            Interlocked.Exchange(ref _zonesFetchedAtTicks, _timeProvider.GetUtcNow().UtcDateTime.Ticks);
+            foreach (var zone in zones)
+            {
+                _zoneFeeds.GetOrAdd(zone.ZoneId, _ => new FeedState());
+            }
+
+            return zones;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Background refresh of GetZones failed; preserving previous zone list.");
+            return _zones;
+        }
+        finally
+        {
+            _zonesLock.Release();
+        }
+    }
+
+    public Task<LiveDisplaySnapshot?> GetSnapshotAsync(CancellationToken cancellationToken = default) =>
+        GetFeedSnapshotAsync(_defaultFeed, zoneId: null, cancellationToken);
+
+    public Task<LiveDisplaySnapshot?> RefreshAsync(CancellationToken cancellationToken = default) =>
+        RefreshFeedAsync(_defaultFeed, zoneId: null, cancellationToken);
+
+    public Task<LiveDisplaySnapshot?> GetZoneSnapshotAsync(int zoneId, CancellationToken cancellationToken = default) =>
+        GetFeedSnapshotAsync(_zoneFeeds.GetOrAdd(zoneId, _ => new FeedState()), zoneId, cancellationToken);
+
+    public LiveDisplaySnapshot? PeekZoneSnapshot(int zoneId) =>
+        _zoneFeeds.TryGetValue(zoneId, out var state) ? state.Current : null;
+
+    public byte[]? PeekZoneHistoryJsonBytes(int zoneId) =>
+        _zoneFeeds.TryGetValue(zoneId, out var state) ? state.HistoryJsonBytes : null;
+
+    public string? GetZoneLastError(int zoneId) =>
+        _zoneFeeds.TryGetValue(zoneId, out var state) ? state.LastError : null;
+
+    public Task<LiveDisplaySnapshot?> RefreshZoneAsync(int zoneId, CancellationToken cancellationToken = default) =>
+        RefreshFeedAsync(_zoneFeeds.GetOrAdd(zoneId, _ => new FeedState()), zoneId, cancellationToken);
+
+    private async Task<LiveDisplaySnapshot?> GetFeedSnapshotAsync(
+        FeedState state,
+        int? zoneId,
+        CancellationToken cancellationToken)
+    {
+        var existing = state.Current;
         if (existing is not null)
         {
             return existing;
         }
 
         // Cold-start single-flight populate: do not let one caller's abort cancel a shared refresh.
-        return await RefreshAsync(CancellationToken.None);
+        return await RefreshFeedAsync(state, zoneId, CancellationToken.None);
     }
 
-    public async Task<LiveDisplaySnapshot?> RefreshAsync(CancellationToken cancellationToken = default)
+    private async Task<LiveDisplaySnapshot?> RefreshFeedAsync(
+        FeedState state,
+        int? zoneId,
+        CancellationToken cancellationToken)
     {
-        await _refreshLock.WaitAsync(cancellationToken);
+        await state.RefreshLock.WaitAsync(cancellationToken);
         try
         {
             var timeoutSeconds = Math.Clamp(_options.RefreshTimeoutSeconds, 1, 30);
@@ -77,20 +186,35 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
             await using var scope = _scopeFactory.CreateAsyncScope();
             var repository = scope.ServiceProvider.GetRequiredService<ILiveRatesRepository>();
 
-            var rawRows = await repository.GetLiveRatesAsync(parameters: null, timeoutCts.Token);
+            IReadOnlyList<IReadOnlyDictionary<string, object?>> rawRows;
+            if (zoneId.HasValue)
+            {
+                rawRows = await repository.GetLiveRatesByZoneAsync(zoneId.Value, timeoutCts.Token);
+            }
+            else if (_dbOptions.UseZoneRatesForDefaultDisplay && _dbOptions.DefaultZoneId > 0)
+            {
+                rawRows = await repository.GetLiveRatesByZoneAsync(_dbOptions.DefaultZoneId, timeoutCts.Token);
+            }
+            else
+            {
+                rawRows = await repository.GetLiveRatesAsync(parameters: null, timeoutCts.Token);
+            }
+
             var items = ParseDisplayRates(rawRows);
             if (items.Count == 0)
             {
-                _lastError = "Stored procedure returned zero rate rows.";
-                _logger.LogWarning("GetLiveRates returned zero displayable rows; preserving previous snapshot.");
-                return _current;
+                state.LastError = "Stored procedure returned zero rate rows.";
+                _logger.LogWarning(
+                    "Live rates SP for {FeedLabel} returned zero displayable rows; preserving previous snapshot.",
+                    zoneId.HasValue ? $"zone {zoneId.Value}" : "default");
+                return state.Current;
             }
 
             var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
             var ratesJson = JsonSerializer.SerializeToUtf8Bytes(items, JsonOptions);
             var payloadHash = Convert.ToHexStringLower(SHA256.HashData(ratesJson))[..16];
 
-            var previous = _current;
+            var previous = state.Current;
             var changed = previous is null || previous.PayloadHash != payloadHash;
             var dataChangedAtUtc = !changed && previous is not null
                 ? previous.DataChangedAtUtc
@@ -120,12 +244,12 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
                 DataChangedAtUtc: dataChangedAtUtc,
                 LastError: null);
 
-            _current = next;
-            _lastError = null;
-            RecordHistoryPoints(items, nowUtc);
+            state.Current = next;
+            state.LastError = null;
+            RecordHistoryPoints(state, items, nowUtc);
             if (changed)
             {
-                _streamHub?.BroadcastRates(next);
+                _streamHub?.BroadcastRates(next, zoneId);
             }
             return next;
         }
@@ -135,17 +259,20 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
         }
         catch (Exception ex)
         {
-            _lastError = ex.Message;
-            _logger.LogError(ex, "Background refresh of GetLiveRates failed; previous FetchedAtUtc preserved.");
-            return _current;
+            state.LastError = ex.Message;
+            _logger.LogError(
+                ex,
+                "Background refresh of {FeedLabel} failed; previous FetchedAtUtc preserved.",
+                zoneId.HasValue ? $"zone {zoneId.Value}" : "default");
+            return state.Current;
         }
         finally
         {
-            _refreshLock.Release();
+            state.RefreshLock.Release();
         }
     }
 
-    private void RecordHistoryPoints(IReadOnlyList<DisplayRateItem> items, DateTime nowUtc)
+    private static void RecordHistoryPoints(FeedState state, IReadOnlyList<DisplayRateItem> items, DateTime nowUtc)
     {
         var tsMs = new DateTimeOffset(nowUtc, TimeSpan.Zero).ToUnixTimeMilliseconds();
         var updated = false;
@@ -157,10 +284,10 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
             var ask = item.AskPkr > 0m ? item.AskPkr : item.Ask;
             if (bid <= 0m && ask <= 0m) continue;
 
-            if (!_history.TryGetValue(item.Symbol, out var q))
+            if (!state.History.TryGetValue(item.Symbol, out var q))
             {
                 q = new Queue<(long TsMs, decimal Bid, decimal Ask)>(MaxHistoryPointsPerSymbol + 1);
-                _history[item.Symbol] = q;
+                state.History[item.Symbol] = q;
             }
 
             var shouldAppend = q.Count == 0;
@@ -185,10 +312,10 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
             }
         }
 
-        if (!updated && _historyJsonBytes is not null) return;
+        if (!updated && state.HistoryJsonBytes is not null) return;
 
-        var points = new Dictionary<string, object[][]>(_history.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (var kv in _history)
+        var points = new Dictionary<string, object[][]>(state.History.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in state.History)
         {
             var arr = new object[kv.Value.Count][];
             var idx = 0;
@@ -206,7 +333,7 @@ public sealed class LiveDisplaySnapshotStore : ILiveDisplaySnapshotStore
             maxPoints = MaxHistoryPointsPerSymbol,
             points,
         };
-        _historyJsonBytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
+        state.HistoryJsonBytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
     }
 
     /// <summary>

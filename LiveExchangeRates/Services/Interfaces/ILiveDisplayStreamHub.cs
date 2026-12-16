@@ -13,15 +13,21 @@ public interface ILiveDisplayStreamHub
 
     DateTime LastBroadcastUtc { get; }
 
+    int GetSubscriberCount(int? zoneId);
+
+    DateTime GetLastBroadcastUtc(int? zoneId);
+
     bool TrySubscribe(out Guid subscriberId, out ChannelReader<string> reader);
+
+    bool TrySubscribe(int? zoneId, out Guid subscriberId, out ChannelReader<string> reader);
 
     void Unsubscribe(Guid subscriberId);
 
-    void BroadcastRates(LiveDisplaySnapshot snapshot);
+    void BroadcastRates(LiveDisplaySnapshot snapshot, int? zoneId = null);
 
-    void BroadcastHeartbeat(DateTime fetchedAtUtc, DateTime dataChangedAtUtc, DateTime serverTimeUtc, bool stale);
+    void BroadcastHeartbeat(DateTime fetchedAtUtc, DateTime dataChangedAtUtc, DateTime serverTimeUtc, bool stale, int? zoneId = null);
 
-    void BroadcastPaused(DateTime? fetchedAtUtc, DateTime? dataChangedAtUtc, DateTime serverTimeUtc, string message);
+    void BroadcastPaused(DateTime? fetchedAtUtc, DateTime? dataChangedAtUtc, DateTime serverTimeUtc, string message, int? zoneId = null);
 
     int BroadcastConfigChanged(string revision, string updatedAtUtc);
 }

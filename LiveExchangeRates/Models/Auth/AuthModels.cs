@@ -1,0 +1,252 @@
+namespace LiveExchangeRates.Models.Auth;
+
+public static class RoleNames
+{
+    public const string SuperAdmin = "SuperAdmin";
+    public const string TreasuryAdmin = "TreasuryAdmin";
+    public const string ZoneManager = "ZoneManager";
+    public const string DisplayEditor = "DisplayEditor";
+    public const string BranchStaff = "BranchStaff";
+    public const string DisplayDevice = "DisplayDevice";
+    public const string Auditor = "Auditor";
+
+    public static readonly string[] AllHumanRoles =
+    [
+        SuperAdmin,
+        TreasuryAdmin,
+        ZoneManager,
+        DisplayEditor,
+        BranchStaff,
+        Auditor
+    ];
+}
+
+public sealed record UserScopeEntry(string ScopeType, int? ZoneId, int? LocationId);
+
+public sealed class PpsPrincipal
+{
+    public bool IsDevice { get; init; }
+    public Guid? LoginGuid { get; init; }
+    public string? Username { get; init; }
+    public string? DisplayName { get; init; }
+    public Guid? SessionId { get; init; }
+    public string? CsrfToken { get; init; }
+    public bool TotpEnabled { get; init; }
+
+    public Guid? DeviceId { get; init; }
+    public string? DeviceName { get; init; }
+    public int? DeviceLocationId { get; init; }
+    public int? DeviceZoneId { get; init; }
+    public string? DeviceDisplayType { get; init; }
+
+    public IReadOnlySet<string> Roles { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyList<UserScopeEntry> Scopes { get; init; } = [];
+    public bool HasGlobalScope { get; init; }
+    public IReadOnlySet<int> AllowedZoneIds { get; init; } = new HashSet<int>();
+    public IReadOnlySet<int> AllowedLocationIds { get; init; } = new HashSet<int>();
+
+    public bool IsInRole(params string[] candidateRoles)
+    {
+        for (var i = 0; i < candidateRoles.Length; i++)
+        {
+            if (Roles.Contains(candidateRoles[i])) return true;
+        }
+        return false;
+    }
+
+    public bool CanViewZone(int zoneId)
+    {
+        if (IsDevice)
+        {
+            return DeviceZoneId == zoneId;
+        }
+
+        if (HasGlobalScope || IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor))
+        {
+            return true;
+        }
+
+        return AllowedZoneIds.Contains(zoneId);
+    }
+
+    public bool CanManageZonePricing(int zoneId)
+    {
+        if (IsDevice) return false;
+        if (IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin)) return true;
+        if (IsInRole(RoleNames.ZoneManager))
+        {
+            return HasGlobalScope || AllowedZoneIds.Contains(zoneId);
+        }
+        return false;
+    }
+
+    public bool CanManageDeviceLocation(int locationId, int zoneId)
+    {
+        if (IsDevice) return false;
+        if (IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin)) return true;
+        if (IsInRole(RoleNames.ZoneManager))
+        {
+            return HasGlobalScope || AllowedLocationIds.Contains(locationId) || AllowedZoneIds.Contains(zoneId);
+        }
+        return false;
+    }
+
+    public bool CanEditDisplaySettings(string scopeType, int scopeId)
+    {
+        if (IsDevice) return false;
+        if (IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor))
+        {
+            return true;
+        }
+        if (IsInRole(RoleNames.ZoneManager))
+        {
+            return string.Equals(scopeType, "ZONE", StringComparison.OrdinalIgnoreCase) && AllowedZoneIds.Contains(scopeId)
+                || string.Equals(scopeType, "LOCATION", StringComparison.OrdinalIgnoreCase) && AllowedLocationIds.Contains(scopeId);
+        }
+        return false;
+    }
+}
+
+public sealed record UserAuthRecord(
+    Guid LoginGuid,
+    string Username,
+    string DisplayName,
+    int? LocationsId,
+    int Status,
+    string? PasswordHashV2,
+    string? TotpSecretEnc,
+    bool TotpEnabled,
+    Guid SecurityStamp,
+    int FailedLoginCount,
+    DateTime? LockoutEndUtc,
+    IReadOnlySet<string> Roles,
+    IReadOnlyList<UserScopeEntry> Scopes,
+    bool HasGlobalScope,
+    IReadOnlySet<int> AllowedZoneIds,
+    IReadOnlySet<int> AllowedLocationIds);
+
+public sealed record SessionValidationResult(
+    Guid SessionId,
+    PpsPrincipal Principal,
+    DateTime ExpiresAtUtc,
+    DateTime AbsoluteExpiresAtUtc);
+
+public sealed record DeviceAuthRecord(
+    Guid DeviceId,
+    string Name,
+    int LocationId,
+    int ZoneId,
+    string DisplayType,
+    string Status,
+    DateTime PairedAtUtc,
+    DateTime? LastSeenAtUtc,
+    string? LastIp);
+
+public sealed record LoginRequest(string Username, string Password, string? TotpCode);
+public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
+public sealed record ConfirmTotpRequest(string Code);
+
+public sealed record StartPairingRequest(string? RequestedName, Guid? DeviceId);
+
+public sealed record ApprovePairingRequest(
+    int LocationId,
+    int ZoneId,
+    string DisplayType,
+    string? DeviceName,
+    Guid? ExistingDeviceId);
+
+public sealed record LocationZoneBinding(int LocationId, int ZoneId, string ZoneName, string DisplayType);
+
+public sealed record LocationSummary(
+    int Id,
+    string Location,
+    string Company,
+    int? PrimaryZoneId,
+    int Status,
+    IReadOnlyList<LocationZoneBinding> Zones);
+
+public sealed record UpsertLocationRequest(int? Id, string Location, string Company, int? PrimaryZoneId, int Status);
+public sealed record AssignLocationZoneRequest(int ZoneId, string DisplayType);
+
+public sealed record AdminUserSummary(
+    Guid LoginGuid,
+    string Username,
+    string DisplayName,
+    int? LocationsId,
+    int Status,
+    bool HasPassword,
+    bool TotpEnabled,
+    IReadOnlyList<string> Roles,
+    IReadOnlyList<UserScopeEntry> Scopes);
+
+public sealed record CreateUserRequest(
+    string Username,
+    string DisplayName,
+    string Password,
+    int? LocationsId,
+    IReadOnlyList<string> Roles,
+    IReadOnlyList<UserScopeEntry> Scopes);
+
+public sealed record UpdateUserRolesScopesRequest(
+    int? LocationsId,
+    int Status,
+    IReadOnlyList<string> Roles,
+    IReadOnlyList<UserScopeEntry> Scopes);
+
+public sealed record DisplaySettingsRecord(
+    int SettingId,
+    string ScopeType,
+    int ScopeId,
+    string Revision,
+    string ConfigJson,
+    DateTime UpdatedAtUtc,
+    byte[] RowVersion);
+
+public sealed record UpsertDisplaySettingsRequest(
+    string ScopeType,
+    int ScopeId,
+    object Config);
+
+public sealed record DevicePairingSummary(
+    Guid PairingId,
+    string Code,
+    Guid? DeviceId,
+    string? RequestedName,
+    string Status,
+    int? LocationId,
+    int? ZoneId,
+    string? DisplayType,
+    DateTime CreatedAtUtc,
+    DateTime ExpiresAtUtc);
+
+public sealed record DeviceSummary(
+    Guid DeviceId,
+    string Name,
+    int LocationId,
+    string LocationName,
+    int ZoneId,
+    string ZoneName,
+    string DisplayType,
+    string Status,
+    DateTime PairedAtUtc,
+    DateTime? LastSeenAtUtc,
+    string? LastIp,
+    bool IsStale);
+
+public sealed record AuditLogEntry(
+    long AuditId,
+    DateTime OccurredAtUtc,
+    Guid? ActorLoginGuid,
+    string? ActorUsername,
+    string Action,
+    string EntityType,
+    string EntityId,
+    string? BeforeJson,
+    string? AfterJson,
+    string? IpAddress,
+    string? CorrelationId);
+
+public sealed record PricingUpdateResult(
+    int StatusCode,
+    string Message,
+    byte[]? NewRowVersion);

@@ -1,0 +1,218 @@
+using LiveExchangeRates.Models.Auth;
+using LiveExchangeRates.Models.Configuration;
+using LiveExchangeRates.Repositories.Interfaces;
+using LiveExchangeRates.Services.Auth;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
+
+namespace LiveExchangeRates.Controllers;
+
+[ApiController]
+[Route("api/v1/devices")]
+[Produces("application/json")]
+public sealed class DevicePairingController : ControllerBase
+{
+    private readonly IAuthRepository _authRepo;
+    private readonly IRevocationEpochTracker _epochTracker;
+    private readonly LiveDisplayOptions _options;
+    private readonly IHostEnvironment _environment;
+    private readonly TimeProvider _timeProvider;
+
+    public DevicePairingController(
+        IAuthRepository authRepo,
+        IRevocationEpochTracker epochTracker,
+        IOptions<LiveDisplayOptions> options,
+        IHostEnvironment environment,
+        TimeProvider? timeProvider = null)
+    {
+        _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
+        _epochTracker = epochTracker ?? throw new ArgumentNullException(nameof(epochTracker));
+        _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+        _environment = environment ?? throw new ArgumentNullException(nameof(environment));
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    [HttpPost("pair/start")]
+    [EnableRateLimiting("LiveDisplayPolicy")]
+    public async Task<IActionResult> StartPairing([FromBody] StartPairingRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var expiresAtUtc = _timeProvider.GetUtcNow().UtcDateTime.AddMinutes(10);
+        var (pairingId, code, exp) = await _authRepo.StartDevicePairingAsync(
+            request?.RequestedName,
+            request?.DeviceId,
+            expiresAtUtc,
+            cancellationToken);
+
+        return Ok(new { ok = true, pairingId, code, expiresAtUtc = exp });
+    }
+
+    public sealed record PollPairingRequest(Guid PairingId);
+
+    [HttpPost("pair/poll")]
+    [EnableRateLimiting("LiveDisplayPolicy")]
+    public async Task<IActionResult> PollPairing([FromBody] PollPairingRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        if (request is null || request.PairingId == Guid.Empty)
+        {
+            return BadRequest(new { ok = false, error = "pairingId is required." });
+        }
+
+        var (status, issuedToken, device, expiresAtUtc) = await _authRepo.PollDevicePairingAsync(request.PairingId, cancellationToken);
+        if (status == "NOT_FOUND")
+        {
+            return NotFound(new { ok = false, error = "Pairing request not found." });
+        }
+
+        if (status == "CLAIMED" && !string.IsNullOrWhiteSpace(issuedToken) && device is not null)
+        {
+            var cookieName = AuthCookieHelper.GetDeviceCookieName(HttpContext, _environment);
+            Response.Cookies.Append(
+                cookieName,
+                issuedToken,
+                AuthCookieHelper.BuildAuthCookieOptions(HttpContext, _environment, _timeProvider.GetUtcNow().AddYears(1)));
+        }
+
+        return Ok(new
+        {
+            ok = true,
+            status,
+            expiresAtUtc,
+            device = device is null ? null : new
+            {
+                device.DeviceId,
+                device.Name,
+                device.LocationId,
+                device.ZoneId,
+                device.DisplayType,
+                device.Status
+            }
+        });
+    }
+
+    [HttpGet("pair/pending")]
+    public async Task<IActionResult> GetPendingPairings(CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        {
+            return Forbid();
+        }
+
+        var pending = await _authRepo.GetPendingPairingsAsync(cancellationToken);
+        return Ok(new { ok = true, pairings = pending });
+    }
+
+    [HttpPost("pair/{pairingId:guid}/approve")]
+    public async Task<IActionResult> ApprovePairing(
+        Guid pairingId,
+        [FromBody] ApprovePairingRequest? request,
+        CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice || !principal.LoginGuid.HasValue)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+
+        if (request is null || request.LocationId <= 0 || request.ZoneId <= 0 || string.IsNullOrWhiteSpace(request.DisplayType))
+        {
+            return BadRequest(new { ok = false, error = "LocationId, ZoneId, and DisplayType are required." });
+        }
+
+        if (!principal.CanManageDeviceLocation(request.LocationId, request.ZoneId))
+        {
+            return NotFound(new { ok = false, error = "Location or zone not found in your scope." });
+        }
+
+        var plainToken = PasswordHasher.GenerateOpaqueToken(32);
+        var tokenHash = PasswordHasher.HashOpaqueToken(plainToken);
+
+        var (ok, error, device) = await _authRepo.ApprovePairingAsync(
+            pairingId,
+            request,
+            principal.LoginGuid.Value,
+            principal.Username ?? "unknown",
+            plainToken,
+            tokenHash,
+            AuthCookieHelper.GetClientIp(HttpContext),
+            cancellationToken);
+
+        if (!ok)
+        {
+            return BadRequest(new { ok = false, error });
+        }
+
+        return Ok(new { ok = true, device });
+    }
+
+    [HttpGet]
+    public async Task<IActionResult> GetDevices(CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.Auditor))
+        {
+            return Forbid();
+        }
+
+        var all = await _authRepo.GetDevicesAsync(_options.DeviceStaleAlertMinutes, cancellationToken);
+        var filtered = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor) || principal.HasGlobalScope
+            ? all
+            : all.Where(d => principal.CanManageDeviceLocation(d.LocationId, d.ZoneId)).ToArray();
+
+        return Ok(new { ok = true, staleAlertMinutes = _options.DeviceStaleAlertMinutes, devices = filtered });
+    }
+
+    [HttpPost("{deviceId:guid}/revoke")]
+    public async Task<IActionResult> RevokeDevice(Guid deviceId, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        {
+            return Forbid();
+        }
+
+        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin) && !principal.HasGlobalScope)
+        {
+            var devices = await _authRepo.GetDevicesAsync(_options.DeviceStaleAlertMinutes, cancellationToken);
+            var target = devices.FirstOrDefault(d => d.DeviceId == deviceId);
+            if (target is null || !principal.CanManageDeviceLocation(target.LocationId, target.ZoneId))
+            {
+                return NotFound(new { ok = false, error = "Device not found." });
+            }
+        }
+
+        var (found, newEpoch) = await _authRepo.RevokeDeviceAsync(
+            deviceId,
+            principal.LoginGuid,
+            principal.Username,
+            AuthCookieHelper.GetClientIp(HttpContext),
+            cancellationToken);
+
+        if (!found)
+        {
+            return NotFound(new { ok = false, error = "Device not found." });
+        }
+
+        _epochTracker.NotifyLocalBump(newEpoch);
+        return Ok(new { ok = true, deviceId, status = "REVOKED", revocationEpoch = newEpoch });
+    }
+}

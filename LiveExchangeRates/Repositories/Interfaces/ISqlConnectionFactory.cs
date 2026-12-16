@@ -8,4 +8,7 @@ namespace LiveExchangeRates.Repositories.Interfaces;
 public interface ISqlConnectionFactory
 {
     Task<DbConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default);
+
+    Task<DbConnection> CreateOpenWriteConnectionAsync(CancellationToken cancellationToken = default) =>
+        CreateOpenConnectionAsync(cancellationToken);
 }

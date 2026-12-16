@@ -16,13 +16,15 @@ namespace LiveExchangeRates.Services.Implementations;
 /// </summary>
 public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
 {
+    private sealed record SubscriberEntry(int? ZoneId, Channel<string> Channel);
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly LiveDisplayOptions _options;
     private readonly TimeProvider _timeProvider;
-    private readonly ConcurrentDictionary<Guid, Channel<string>> _subscribers = new();
+    private readonly ConcurrentDictionary<Guid, SubscriberEntry> _subscribers = new();
+    private readonly ConcurrentDictionary<int, long> _lastBroadcastTicksByFeed = new();
     private int _activeCount;
-    private long _lastBroadcastTicks;
 
     public LiveDisplayStreamHub(
         IOptions<LiveDisplayOptions> options,
@@ -34,10 +36,25 @@ public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
 
     public int ActiveSubscriberCount => Volatile.Read(ref _activeCount);
 
-    public DateTime LastBroadcastUtc =>
-        new(Volatile.Read(ref _lastBroadcastTicks), DateTimeKind.Utc);
+    public DateTime LastBroadcastUtc => GetLastBroadcastUtc(null);
 
-    public bool TrySubscribe(out Guid subscriberId, out ChannelReader<string> reader)
+    public int GetSubscriberCount(int? zoneId)
+    {
+        var count = 0;
+        foreach (var (_, entry) in _subscribers)
+        {
+            if (entry.ZoneId == zoneId) count++;
+        }
+        return count;
+    }
+
+    public DateTime GetLastBroadcastUtc(int? zoneId) =>
+        new(_lastBroadcastTicksByFeed.GetValueOrDefault(zoneId ?? 0), DateTimeKind.Utc);
+
+    public bool TrySubscribe(out Guid subscriberId, out ChannelReader<string> reader) =>
+        TrySubscribe(null, out subscriberId, out reader);
+
+    public bool TrySubscribe(int? zoneId, out Guid subscriberId, out ChannelReader<string> reader)
     {
         var max = Math.Clamp(_options.MaxStreamSubscribers, 1, 5000);
         while (true)
@@ -64,7 +81,7 @@ public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
         });
 
         subscriberId = Guid.NewGuid();
-        _subscribers[subscriberId] = channel;
+        _subscribers[subscriberId] = new SubscriberEntry(zoneId, channel);
         reader = channel.Reader;
         return true;
     }
@@ -72,25 +89,26 @@ public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
     public void Unsubscribe(Guid subscriberId)
     {
         if (subscriberId == Guid.Empty) return;
-        if (_subscribers.TryRemove(subscriberId, out var channel))
+        if (_subscribers.TryRemove(subscriberId, out var entry))
         {
-            channel.Writer.TryComplete();
+            entry.Channel.Writer.TryComplete();
             Interlocked.Decrement(ref _activeCount);
         }
     }
 
-    public void BroadcastRates(LiveDisplaySnapshot snapshot)
+    public void BroadcastRates(LiveDisplaySnapshot snapshot, int? zoneId = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var json = Encoding.UTF8.GetString(snapshot.JsonBytes);
-        BroadcastFrame(FormatEvent("rates", json));
+        BroadcastFrame(FormatEvent("rates", json), zoneId, allZones: false);
     }
 
     public void BroadcastHeartbeat(
         DateTime fetchedAtUtc,
         DateTime dataChangedAtUtc,
         DateTime serverTimeUtc,
-        bool stale)
+        bool stale,
+        int? zoneId = null)
     {
         var json = JsonSerializer.Serialize(new
         {
@@ -99,14 +117,15 @@ public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
             serverTimeUtc,
             stale
         }, JsonOptions);
-        BroadcastFrame(FormatEvent("heartbeat", json));
+        BroadcastFrame(FormatEvent("heartbeat", json), zoneId, allZones: false);
     }
 
     public void BroadcastPaused(
         DateTime? fetchedAtUtc,
         DateTime? dataChangedAtUtc,
         DateTime serverTimeUtc,
-        string message)
+        string message,
+        int? zoneId = null)
     {
         var json = JsonSerializer.Serialize(new
         {
@@ -115,7 +134,7 @@ public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
             serverTimeUtc,
             message
         }, JsonOptions);
-        BroadcastFrame(FormatEvent("paused", json));
+        BroadcastFrame(FormatEvent("paused", json), zoneId, allZones: false);
     }
 
     public int BroadcastConfigChanged(string revision, string updatedAtUtc)
@@ -125,19 +144,29 @@ public sealed class LiveDisplayStreamHub : ILiveDisplayStreamHub
             revision,
             updatedAtUtc
         }, JsonOptions);
-        return BroadcastFrame(FormatEvent("config", json));
+        return BroadcastFrame(FormatEvent("config", json), zoneId: null, allZones: true);
     }
 
     public static string FormatEvent(string eventName, string jsonData) =>
         $"event: {eventName}\ndata: {jsonData}\n\n";
 
-    private int BroadcastFrame(string frame)
+    private int BroadcastFrame(string frame, int? zoneId, bool allZones)
     {
-        Volatile.Write(ref _lastBroadcastTicks, _timeProvider.GetUtcNow().UtcDateTime.Ticks);
-        var delivered = 0;
-        foreach (var (_, channel) in _subscribers)
+        var ticks = _timeProvider.GetUtcNow().UtcDateTime.Ticks;
+        if (allZones)
         {
-            if (channel.Writer.TryWrite(frame))
+            _lastBroadcastTicksByFeed[0] = ticks;
+        }
+        else
+        {
+            _lastBroadcastTicksByFeed[zoneId ?? 0] = ticks;
+        }
+
+        var delivered = 0;
+        foreach (var (_, entry) in _subscribers)
+        {
+            if (!allZones && entry.ZoneId != zoneId) continue;
+            if (entry.Channel.Writer.TryWrite(frame))
             {
                 delivered++;
             }

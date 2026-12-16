@@ -1,44 +1,48 @@
 # PPSRates (`LiveExchangeRates`)
 
-Read-only ASP.NET Core (`.NET 11.0`) Web API serving real-time FX exchange rates from SQL Server (`DBRatesLiveApi.dbo.GetLiveRates`) to the `https://pakistancurrency.com/live-display` desktop PWA via Cloudflare Tunnel (`https://live-rates.mk313.com`).
+ASP.NET Core (`.NET 11.0`) Web API serving multi-zone FX rates, RBAC authentication, TV device pairing, SQL-backed display layout settings, and immutable audit logging from SQL Server (`DBRatesLiveApi`) to `https://pakistancurrency.com/rates` via Cloudflare Tunnel (`https://live-rates.mk313.com`).
 
-## Endpoints
+## Endpoints (`/api/v1/...`)
 
-| Endpoint | Purpose | Caching / Fail-Closed Behavior |
+| Area | Endpoints | Notes |
 |---|---|---|
-| `GET /api/v1/LiveRates/display` | Public live display feed projecting `bid`, `ask`, `bidPkr`, `askPkr`, `ttRate`, `high`, `low`, `open`, `change`, `changePct`, `fetchedAtUtc`, and `dataChangedAtUtc` (ignores query strings; excludes internal `COMMISSION`; trims symbol names) | Served from singleton 2s RAM snapshot; `fetchedAtUtc`-aware `ETag` `304` (never pins stale timestamps on flat markets); `Cache-Control: public, max-age=0, s-maxage=2, must-revalidate`; static `Access-Control-Allow-Origin: https://pakistancurrency.com` (no `Vary: Origin`); **fails closed with `HTTP 503`** when snapshot age > 15s |
-| `GET /api/v1/LiveRates/display/stream` | Real-time SSE broadcaster pushing `rates`, `heartbeat`, `stale`, and `config-changed` events to connected TVs | Up to 600 concurrent SSE clients (`Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`); automatic client fallback to `/display` polling if unavailable |
-| `POST /api/v1/LiveRates/display/config-ping` | Authenticated webhook triggered by CRM saves (`X-Display-Webhook-Secret`) to broadcast `config-changed` over SSE | Zero-polling CRM config delivery; TVs immediately refetch `/data/live-display-config.json` from CDN |
-| `GET /api/v1/LiveRates/display/history` | RAM-backed intraday tick history ring buffer (`LiveDisplayHistoryStore`) powering the Live Currency Graph | `Cache-Control: public, max-age=0, s-maxage=10, must-revalidate`; zero SQL queries |
-| `GET /health` | Origin liveness & snapshot freshness probe | `Cache-Control: no-store`; `200` when snapshot age ≤ 15s, `503` when degraded/initializing |
-| `GET /api/v1/LiveRates` | Internal/legacy raw SP endpoint (blocked externally by Cloudflare WAF on `live-rates.mk313.com`) | Executes `GetLiveRates` with validated parameter names |
+| **Live Display** | `GET /api/v1/LiveRates/display`, `/display/zones`, `/display/zones/{zoneId}`, `/display/history`, `/display/zones/{zoneId}/history`, `/display/stream`, `/display/zones/{zoneId}/stream` | RAM-cached 2s SQL snapshot + 120-point intraday ring buffer + SSE hub (max 600 subscribers). Returns `404` for out-of-scope zones, `401` when `IsAuthRequired` is active, `Cache-Control: private, no-store` under auth, and fails closed (`503`) if snapshot age exceeds 15s. |
+| **Zone Pricing** | `GET/PUT /api/v1/LiveRates/zones/{zoneId}/settings` | Accepts flat & nested `RateSettings` JSON, enforces Base > 0, `Commission`/`TTCommission` in `[-20, 20]`, max 6 decimals, `If-Match`/`RowVersion` (`412` on conflict), `admin.UpdateZonePricing`, and immediate snapshot refresh. |
+| **Auth** | `POST /api/v1/auth/login`, `/logout`, `/totp/setup`, `/totp/confirm`, `/password`, `GET /me` | `__Host-pps.sid` HttpOnly/Secure/SameSite=Strict cookie (8h idle, 12h max), `X-CSRF-Token`, PBKDF2-SHA256 (`210k` iterations), RFC 6238 TOTP + AES-GCM, 5-attempt lockout, `SecurityStamp` rotation. |
+| **TV Devices** | `POST /api/v1/devices/pair/start`, `/pair/poll`, `/pair/{id}/approve`, `/{id}/revoke`, `GET /pair/pending`, `GET /` | 6-char pairing codes bound to `dbo.LocationZones`, 256-bit `__Host-pps.dev` cookie (SHA-256 hashed in SQL), offline alert (>10m), `auth.RevocationEpoch` SSE termination within 5s. |
+| **Display Settings** | `GET /api/v1/display-settings`, `GET /all`, `PUT /` | SQL-backed layout & announcement settings (`LOCATION` → `ZONE` → `GLOBAL` inheritance in `display.Settings`), `If-Match`/`RowVersion` `412`, instant SSE `event: config` broadcast (retires `live-config.mk313.com`). |
+| **Admin Directory & Audit** | `GET/PUT /api/v1/admin/locations`, `/locations/{id}/zones`, `GET/POST /users`, `PUT /users/{id}/roles`, `POST /users/{id}/revoke`, `GET /audit` | Multi-display `LocationZones` management (`CUSTOMER-DISPLAY`, `LOCATION-DISPLAY`, `INDIVIDUAL-DISPLAY`), user roles/scopes, session revocation, append-only `audit.ChangeLog`. |
+| **Health** | `GET /health` | Snapshot freshness & per-zone health probe (`200` healthy, `503` degraded/initializing). |
 
-## Architecture & Security Hardening
+## RBAC Roles (`auth.Roles`)
 
-- **Fixed SQL load (0.5 QPS):** `LiveDisplayRefreshService` (`BackgroundService`) + `LiveDisplaySnapshotStore` (`SemaphoreSlim` single-flight) refreshes `GetLiveRates` every 2 seconds on loopback `127.0.0.1`, swapping an immutable pre-serialized JSON snapshot in RAM. Concurrent display polls never stampede SQL Server.
-- **Honest freshness timestamps:** On SQL errors, `fetchedAtUtc` is preserved (never overwritten with `DateTime.UtcNow`) so downstream displays fail closed into their Liquid Glass offline shield after 15 seconds.
-- **Tunnel-safe middleware order (`Program.cs`):** `UseForwardedHeaders` (loopback only) → static single-origin CORS (`https://pakistancurrency.com`, no `Vary: Origin`, handles `OPTIONS` 204) → `ExceptionHandlingMiddleware` → per-IP `RateLimiter` (`CF-Connecting-IP`, 300 req/min) → controllers & `/health`. `UseHttpsRedirection` is disabled behind Cloudflare Tunnel (`LiveDisplay:DisableHttpsRedirection = true`).
-- **Secret hygiene:** `appsettings.json` contains placeholders only. Production SQL credentials live strictly in host-local `C:\inetpub\wwwroot\LiveExchangeRates\appsettings.Production.json` (gitignored, ACLs locked to `SYSTEM`, `Administrators`, `IIS AppPool\LiveExchangeRates`, using `Server=127.0.0.1;...;ApplicationIntent=ReadOnly;Connect Timeout=5;`).
+1. `SuperAdmin` — Full system access across users, locations, zones, pricing, display settings, TV devices, and audit logs.
+2. `TreasuryAdmin` — Manage pricing across all zones, approve/revoke TV devices, view audit logs.
+3. `ZoneManager` — Scoped pricing, device approval/revocation, and zone/location display settings.
+4. `DisplayEditor` — Edit global, zone, or location TV layout/ticker settings in `display.Settings`.
+5. `BranchStaff` — View authorized live market rates within assigned scope.
+6. `DisplayDevice` — Paired TV cookie bound to a single `LocationZones` feed.
+7. `Auditor` — Read-only access to pricing, locations, users, TV devices, and `audit.ChangeLog`.
 
-## Local Development & Tests
+## SQL Migrations (`sql/migrations/`)
+
+Run idempotently in order against `DBRatesLiveApi`:
+- `000_baseline_check.sql` — Inspects `Zones` JSON shapes & SP metadata.
+- `001_hotfix_sps.sql` — Fixes `GetLiveRatesByZoneid` (`Z.DisplayType`, `'PKR','USD'`, loop reset), `GetZoneSettingsByZoneid` (`@ASKAED`, trimmed join), `UpdateSettingsByZoneid` errors.
+- `002_topology_and_concurrency.sql` — `Zones.RowVersion`, `UQ_Zones_ZoneID_DisplayType`, `dbo.LocationZones`.
+- `003_rbac_auth_devices.sql` — `dbo.LoginUsers` security columns + `auth.Roles`, `UserRoles`, `UserScopes`, `Sessions`, `Devices`, `DevicePairings`, `RevocationEpoch`.
+- `004_display_settings.sql` — `display.Settings` seeded with global config.
+- `005_audit_changelog.sql` — Append-only `audit.ChangeLog`.
+- `006_admin_update_zone_pricing.sql` — Transactional validated pricing SP with `UPDLOCK`/`RowVersion` + audit insert.
+- `007_least_privilege_roles.sql` — Splits `pps_read_role` and `pps_write_role` (denies `UPDATE`/`DELETE` on `audit.ChangeLog`).
+
+## Local Development, Deploy & Verification Tools
 
 ```powershell
-dotnet test
-dotnet run --project LiveExchangeRates/LiveExchangeRates.csproj
+dotnet test LiveExchangeRates.Tests\LiveExchangeRates.Tests.csproj
+.\scripts\deploy-iis.ps1     # Test -> self-contained win-x64 publish -> IIS swap (preserves appsettings.Production.json) -> verify
+.\scripts\verify-prod.ps1    # Read-only health, /rates portal, auth/me, display-settings & zone checks
 ```
 
-## Production Deployment (`115.186.173.210` / `intelserver-wan`)
-
-1. Publish self-contained `win-x64` (`.NET 11.0` bundled — server only has `.NET 8.0` installed):
-   ```powershell
-   dotnet publish LiveExchangeRates/LiveExchangeRates.csproj -c Release -r win-x64 --self-contained true -o ./publish
-   ```
-2. Stop AppPool `LiveExchangeRates`, sync `./publish` to `C:\inetpub\wwwroot\LiveExchangeRates` (preserving host-local `appsettings.Production.json`), and start AppPool (`AlwaysRunning`, `idleTimeout=0`, `preloadEnabled=true`, 04:00 daily recycle).
-3. Tunnel service: Windows service `cloudflared` (Automatic) runs tunnel **`pce-live-rates`** (`--token-file C:\ProgramData\cloudflared\live-rates.token --protocol http2`) exposing `https://live-rates.mk313.com` → `http://127.0.0.1:8085` (WAN port `8085` closed).
-4. Verify:
-   ```powershell
-   curl.exe -sI https://live-rates.mk313.com/health
-   curl.exe -sI "https://live-rates.mk313.com/api/v1/LiveRates/display?bust=1"
-   curl.exe -sI "https://live-rates.mk313.com/api/v1/LiveRates/display?bust=2"  # cf-cache-status: HIT
-   curl.exe -sI https://live-rates.mk313.com/api/v1/LiveRates                  # 403 Forbidden (WAF)
-   ```
+### Rollout Cutover
+`LiveDisplay:RequireAuth` starts `false` in `appsettings.Production.json` with automatic fallback deadline `RequireAuthEnforceAfterUtc = 2027-01-15T00:00:00Z`. Once all branch TVs have paired on `https://pakistancurrency.com/rates/tv`, set `"RequireAuth": true` under `LiveDisplay` in `C:\inetpub\wwwroot\LiveExchangeRates\appsettings.Production.json` on `intelserver-wan`.

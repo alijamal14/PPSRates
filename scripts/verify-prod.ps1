@@ -1,0 +1,55 @@
+param(
+    [string]$OriginBase = 'https://live-rates.mk313.com',
+    [string]$PortalBase = 'https://pakistancurrency.com'
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Net.Http
+
+$handler = New-Object System.Net.Http.HttpClientHandler
+$handler.AllowAutoRedirect = $false
+$client = New-Object System.Net.Http.HttpClient($handler)
+$client.Timeout = [TimeSpan]::FromSeconds(15)
+
+try {
+    Write-Host "=== 1. Origin Health ($OriginBase/health) ===" -ForegroundColor Cyan
+    $healthRes = $client.GetAsync("$OriginBase/health").GetAwaiter().GetResult()
+    $healthJson = $healthRes.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    Write-Output "HTTP $([int]$healthRes.StatusCode) -> $healthJson"
+    if ([int]$healthRes.StatusCode -ne 200) { throw 'Origin health check did not return HTTP 200.' }
+
+    Write-Host "=== 2. Portal Pages ($PortalBase/rates*) ===" -ForegroundColor Cyan
+    foreach ($path in @('/rates', '/rates/tv', '/rates/admin')) {
+        $res = $client.GetAsync("$PortalBase$path").GetAwaiter().GetResult()
+        $html = $res.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $hasNoIndex = $html -match 'noindex'
+        $hasR2 = $html -match 'live-config\.mk313\.com'
+        Write-Output "$path -> HTTP $([int]$res.StatusCode) | noindex=$hasNoIndex | hasR2Url=$hasR2"
+        if ([int]$res.StatusCode -ne 200 -or $hasR2) { throw "Page check failed for $path" }
+    }
+
+    Write-Host "=== 3. Same-Origin Auth & Settings Proxy ($PortalBase/rates/api/*) ===" -ForegroundColor Cyan
+    $meRes = $client.GetAsync("$PortalBase/rates/api/auth/me").GetAwaiter().GetResult()
+    Write-Output "/rates/api/auth/me -> HTTP $([int]$meRes.StatusCode) | CacheControl=$($meRes.Headers.CacheControl)"
+    if ([int]$meRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for unauthenticated /rates/api/auth/me.' }
+
+    $dsRes = $client.GetAsync("$PortalBase/rates/api/display-settings").GetAwaiter().GetResult()
+    $dsObj = $dsRes.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+    Write-Output "/rates/api/display-settings -> HTTP $([int]$dsRes.StatusCode) | ok=$($dsObj.ok) | scope=$($dsObj.scopeType) | rev=$($dsObj.revision)"
+    if ([int]$dsRes.StatusCode -ne 200 -or -not $dsObj.ok) { throw 'Display settings check failed.' }
+
+    foreach ($z in @(1, 2)) {
+        $zr = $client.GetAsync("$PortalBase/rates/api/LiveRates/display/zones/$z").GetAwaiter().GetResult()
+        $zObj = $zr.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        $usd = $zObj.rates | Where-Object { $_.symbol -eq 'USD' } | Select-Object -First 1
+        Write-Output "/rates/api/LiveRates/display/zones/$z -> HTTP $([int]$zr.StatusCode) | count=$($zObj.rates.Count) | USD BID=$($usd.bidPkr) ASK=$($usd.askPkr)"
+        if ([int]$zr.StatusCode -ne 200 -or -not $zObj.success -or $zObj.rates.Count -eq 0) {
+            throw "Zone $z live feed check failed."
+        }
+    }
+
+    Write-Host 'All production verification checks passed.' -ForegroundColor Green
+}
+finally {
+    $client.Dispose()
+}

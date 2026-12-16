@@ -365,4 +365,8 @@ FodyWeavers.xsd
 # Local production secrets and publish output
 appsettings.Production.json
 publish/
+publish_sc/
 graphify-out/
+.council/
+backups/
+*.bak

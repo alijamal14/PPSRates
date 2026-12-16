@@ -21,4 +21,24 @@ public interface ILiveDisplaySnapshotStore
 
     /// <summary>Latest error message observed during refresh, or null when the last refresh succeeded.</summary>
     string? LastError { get; }
+
+    IReadOnlyList<ZoneInfo> PeekZones();
+
+    DateTime? ZonesFetchedAtUtc { get; }
+
+    Task<IReadOnlyList<ZoneInfo>> GetZonesAsync(CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<ZoneInfo>> RefreshZonesAsync(CancellationToken cancellationToken = default);
+
+    bool IsKnownZone(int zoneId);
+
+    Task<LiveDisplaySnapshot?> GetZoneSnapshotAsync(int zoneId, CancellationToken cancellationToken = default);
+
+    LiveDisplaySnapshot? PeekZoneSnapshot(int zoneId);
+
+    byte[]? PeekZoneHistoryJsonBytes(int zoneId);
+
+    string? GetZoneLastError(int zoneId);
+
+    Task<LiveDisplaySnapshot?> RefreshZoneAsync(int zoneId, CancellationToken cancellationToken = default);
 }
