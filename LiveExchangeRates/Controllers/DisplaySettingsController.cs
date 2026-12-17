@@ -42,12 +42,12 @@ public sealed class DisplaySettingsController : ControllerBase
         var resolvedZoneId = principal.IsDevice ? principal.DeviceZoneId : zoneId;
         var resolvedLocationId = principal.IsDevice ? principal.DeviceLocationId : locationId;
 
-        if (!principal.IsDevice && resolvedZoneId.HasValue && !principal.CanViewZone(resolvedZoneId.Value))
+        if (!principal.IsDevice && resolvedZoneId.HasValue && (resolvedZoneId.Value <= 0 || !principal.CanViewZone(resolvedZoneId.Value)))
         {
             return NotFound(new { ok = false, error = "Unknown zone." });
         }
 
-        if (!principal.IsDevice && resolvedLocationId is int loc && !CanRead(principal, "LOCATION", loc))
+        if (!principal.IsDevice && resolvedLocationId is int loc && !PermissionCatalogue.CanReadDisplayScope(principal, "LOCATION", loc))
             return NotFound();
         var record = await _authRepo.GetEffectiveDisplaySettingsAsync(resolvedZoneId, resolvedLocationId, cancellationToken);
         if (record is null)
@@ -85,7 +85,7 @@ public sealed class DisplaySettingsController : ControllerBase
         }
 
         var all = await _authRepo.GetAllDisplaySettingsAsync(cancellationToken);
-        var items = all.Where(r => CanRead(principal, r.ScopeType, r.ScopeId)).Select(r =>
+        var items = all.Where(r => PermissionCatalogue.CanReadDisplayScope(principal, r.ScopeType, r.ScopeId)).Select(r =>
         {
             using var doc = JsonDocument.Parse(r.ConfigJson);
             return new
@@ -103,43 +103,37 @@ public sealed class DisplaySettingsController : ControllerBase
         return Ok(new { ok = true, settings = items });
     }
 
-    private static bool CanRead(PpsPrincipal p, string scope, int id) =>
-        !p.IsDevice && (p.Allows("display.read",scope=="ZONE"?id:0,scope=="LOCATION"?id:0) || p.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor)
-        || p.HasGlobalScope || scope == "GLOBAL" || (scope == "ZONE" && p.AllowedZoneIds.Contains(id))
-        || (scope == "LOCATION" && p.AllowedLocationIds.Contains(id)));
-
     [HttpGet("history")]
     public async Task<IActionResult> History(string scopeType, int scopeId, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
         var p = AuthCookieHelper.GetPrincipal(HttpContext);
-        if (p is null || !p.Has("display.read") && !p.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager,
-            RoleNames.Auditor, RoleNames.TreasuryAdmin) || !CanRead(p, scopeType, scopeId)) return StatusCode(403);
-        var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{scopeType}:{scopeId}");
-        return Ok(new { history = rows.Where(r => r.EntityId == $"{scopeType}:{scopeId}")
+        if (p is null || p.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!PermissionCatalogue.IsValidDisplayScope(scopeType, scopeId)) return BadRequest(new { ok = false, error = "Invalid display scope." });
+        if (!PermissionCatalogue.CanReadDisplayScope(p, scopeType, scopeId)) return StatusCode(403);
+        var normalized = scopeType.Trim().ToUpperInvariant();
+        var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{normalized}:{scopeId}");
+        return Ok(new { history = rows.Where(r => r.EntityId == $"{normalized}:{scopeId}")
             .Select(r => new { r.AuditId, r.OccurredAtUtc, r.ActorUsername, r.BeforeJson, r.AfterJson }) });
     }
-
-    static bool Allowed(PpsPrincipal p,string permission,string type,int id) =>
-        p.Allows(permission,type=="ZONE"?id:0,type=="LOCATION"?id:0);
 
     public record RestoreRequest(string ScopeType, int ScopeId, long AuditId);
 
     [HttpPost("restore")]
     public async Task<IActionResult> Restore(RestoreRequest request, CancellationToken cancellationToken)
     {
+        Response.Headers.CacheControl = "private, no-store";
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
-        if (principal is null || !principal.CanEditDisplaySettings(request.ScopeType, request.ScopeId)
-            || !(principal.IsInRole(RoleNames.SuperAdmin,RoleNames.DisplayEditor)
-            || principal.IsInRole(RoleNames.ZoneManager) && (request.ScopeType=="LOCATION" && principal.AllowedLocationIds.Contains(request.ScopeId)
-            || request.ScopeType=="ZONE" && principal.Scopes.Any(s=>s.ZoneId==request.ScopeId))
-            || Allowed(principal,"display.restore",request.ScopeType,request.ScopeId)))
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!PermissionCatalogue.IsValidDisplayScope(request.ScopeType, request.ScopeId)) return BadRequest(new { ok = false, error = "Invalid display scope." });
+        if (!PermissionCatalogue.CanRestoreDisplayScope(principal, request.ScopeType, request.ScopeId))
             return StatusCode(403);
-        var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{request.ScopeType}:{request.ScopeId}");
+        var normalized = request.ScopeType.Trim().ToUpperInvariant();
+        var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{normalized}:{request.ScopeId}");
         var target = rows.FirstOrDefault(r => r.AuditId == request.AuditId &&
-            r.EntityId == $"{request.ScopeType}:{request.ScopeId}");
+            r.EntityId == $"{normalized}:{request.ScopeId}");
         if (target?.BeforeJson is null) return NotFound();
-        return await Upsert(new(request.ScopeType, request.ScopeId,
+        return await Upsert(new(normalized, request.ScopeId,
             JsonSerializer.Deserialize<JsonElement>(target.BeforeJson)), cancellationToken);
     }
 
@@ -161,10 +155,9 @@ public sealed class DisplaySettingsController : ControllerBase
         }
 
         var scopeType = request.ScopeType.Trim().ToUpperInvariant();
-        if (scopeType == "GLOBAL" ? request.ScopeId != 0 :
-            scopeType is not ("ZONE" or "LOCATION") || request.ScopeId < 1) return BadRequest();
-        var announcementsOnly=!principal.CanEditDisplaySettings(scopeType, request.ScopeId);
-        if (announcementsOnly && !Allowed(principal,"display.announcements",scopeType,request.ScopeId))
+        if (!PermissionCatalogue.IsValidDisplayScope(scopeType, request.ScopeId)) return BadRequest();
+        var announcementsOnly = !PermissionCatalogue.CanPublishDisplayScope(principal, scopeType, request.ScopeId);
+        if (announcementsOnly && !PermissionCatalogue.CanEditAnnouncementsScope(principal, scopeType, request.ScopeId))
         {
             return StatusCode(403);
         }

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace LiveExchangeRates.Models.Auth;
 
 public static class RoleNames
@@ -78,7 +80,7 @@ public sealed class PpsPrincipal
         return AllowedZoneIds.Contains(zoneId) || Allows("pricing.read",zoneId) || Allows("display.read",zoneId);
     }
 
-    private bool HasExplicitZone(int id) => Scopes.Any(s => s.ScopeType=="ZONE" && s.ZoneId==id)
+    internal bool HasExplicitZone(int id) => Scopes.Any(s => s.ScopeType=="ZONE" && s.ZoneId==id)
         || (Scopes.Count==0 && AllowedLocationIds.Count==0 && AllowedZoneIds.Contains(id));
 
     public bool CanManageZonePricing(int zoneId)
@@ -180,7 +182,14 @@ public sealed record ApprovePairingRequest(
     string? DeviceName,
     Guid? ExistingDeviceId);
 
-public sealed record LocationZoneBinding(int LocationId, int ZoneId, string ZoneName, string DisplayType);
+public sealed record LocationZoneBinding(
+    int LocationId,
+    int ZoneId,
+    string ZoneName,
+    string DisplayType,
+    bool IsPrimary = false,
+    int ActiveDeviceCount = 0,
+    int RevokedDeviceCount = 0);
 
 public sealed record LocationSummary(
     int Id,
@@ -188,10 +197,17 @@ public sealed record LocationSummary(
     string Company,
     int? PrimaryZoneId,
     int Status,
-    IReadOnlyList<LocationZoneBinding> Zones);
+    IReadOnlyList<LocationZoneBinding> Zones,
+    bool PrimaryLinkLocked = true,
+    bool HasPrimaryInconsistency = false);
 
+public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, string DisplayType);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpsertLocationRequest(int? Id, string Location, string Company, int? PrimaryZoneId, int Status);
-public sealed record AssignLocationZoneRequest(int ZoneId, string DisplayType);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record AssignLocationZoneRequest(int ZoneId, string DisplayType, int? ExpectedZoneId = null);
 
 public sealed record AdminUserSummary(
     Guid LoginGuid,
@@ -278,3 +294,100 @@ public sealed record PricingUpdateResult(
     int StatusCode,
     string Message,
     byte[]? NewRowVersion);
+
+public sealed record UserCustomGrantEntry(
+    int RoleId,
+    string RoleName,
+    bool RoleEnabled,
+    string RoleRevision,
+    string Scope,
+    int ScopeId);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UserCustomGrantInput(
+    int RoleId,
+    string Scope,
+    int ScopeId,
+    string? ExpectedRoleRevision = null);
+
+public sealed record UserAccessSnapshot(
+    Guid LoginGuid,
+    string Username,
+    string DisplayName,
+    int Status,
+    int? LocationsId,
+    bool TotpEnabled,
+    long ProfileVersion,
+    long AccessVersion,
+    string AccessEtag,
+    string ProfileEtag,
+    string AccountEtag,
+    IReadOnlyList<string> BuiltInRoles,
+    IReadOnlyList<UserScopeEntry> Scopes,
+    IReadOnlyList<UserCustomGrantEntry> CustomGrants,
+    IReadOnlyList<UserSessionSummary> Sessions,
+    UserSessionLimit SessionLimit);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateUserAccessRequest(
+    IReadOnlyList<string> Roles,
+    IReadOnlyList<UserScopeEntry> Scopes,
+    int? LocationsId,
+    IReadOnlyList<UserCustomGrantInput> CustomGrants);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateUserStatusRequest(int Status);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateUserProfileRequest(string Username, string DisplayName);
+
+public sealed record CustomRoleCatalogItem(
+    int Id,
+    string Name,
+    string Description,
+    bool Enabled,
+    IReadOnlyList<string> Permissions,
+    string Revision,
+    int DistinctAssigneeCount);
+
+public sealed record UserAccessMutationResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    UserAccessSnapshot? Snapshot = null,
+    bool NoOp = false,
+    long? NewEpoch = null);
+
+public sealed record CustomRoleMutationResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    CustomRoleCatalogItem? Role = null,
+    bool NoOp = false,
+    long? NewEpoch = null);
+
+public sealed record BranchLinkResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    bool NoOp = false);
+
+public sealed record CreateBranchResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    LocationSummary? Location = null);
+
+public sealed record DeleteUserResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    long? NewEpoch = null);
+
+public sealed record OperationResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    string? ETag = null,
+    bool NoOp = false,
+    long? NewEpoch = null);

@@ -45,7 +45,11 @@ try {
 
     $secRes = $client.GetAsync("$PortalBase/rates/api/admin/security-overview").GetAwaiter().GetResult()
     Write-Output "/rates/api/admin/security-overview -> HTTP $([int]$secRes.StatusCode)"
-    if ([int]$secRes.StatusCode -ne 403) { throw 'Expected HTTP 403 for anonymous /admin/security-overview.' }
+    if ([int]$secRes.StatusCode -notin @(401, 403)) { throw 'Expected HTTP 401 or 403 for anonymous /admin/security-overview.' }
+
+    $permRes = $client.GetAsync("$PortalBase/rates/api/admin/permissions").GetAwaiter().GetResult()
+    Write-Output "/rates/api/admin/permissions -> HTTP $([int]$permRes.StatusCode)"
+    if ([int]$permRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous /admin/permissions.' }
 
     foreach ($z in @(1, 2)) {
         $zr = $client.GetAsync("$PortalBase/rates/api/LiveRates/display/zones/$z").GetAwaiter().GetResult()

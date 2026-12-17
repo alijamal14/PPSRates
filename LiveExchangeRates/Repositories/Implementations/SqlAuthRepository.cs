@@ -9,7 +9,7 @@ using LiveExchangeRates.Repositories.Interfaces;
 
 namespace LiveExchangeRates.Repositories.Implementations;
 
-public sealed class SqlAuthRepository : IAuthRepository
+public sealed partial class SqlAuthRepository : IAuthRepository
 {
     private readonly ISqlConnectionFactory _connectionFactory;
 
@@ -565,37 +565,8 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
         return all.TryGetValue(loginGuid, out var lim) ? lim : new UserSessionLimit(0, "evict_oldest");
     }
 
-    public async Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default)
-    {
-        var all = await GetAllUserSessionLimitsAsync(cancellationToken);
-        if (maxSessions <= 0)
-        {
-            all.Remove(loginGuid);
-        }
-        else
-        {
-            var pol = string.Equals(policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
-            all[loginGuid] = new UserSessionLimit(Math.Clamp(maxSessions, 1, 20), pol);
-        }
-
-        var usersDict = all.ToDictionary(kv => kv.Key.ToString(), kv => new { maxSessions = kv.Value.MaxSessions, policy = kv.Value.Policy });
-        var json = JsonSerializer.Serialize(new { users = usersDict });
-
-        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-MERGE display.Settings AS dst
-USING (SELECT N'GLOBAL' AS ScopeType, 999 AS ScopeId) AS src
-   ON dst.ScopeType = src.ScopeType AND dst.ScopeId = src.ScopeId
-WHEN MATCHED THEN
-    UPDATE SET ConfigJson = @Json, UpdatedBy = @UpdatedBy, UpdatedAtUtc = SYSUTCDATETIME()
-WHEN NOT MATCHED THEN
-    INSERT (ScopeType, ScopeId, Revision, ConfigJson, UpdatedBy)
-    VALUES (N'GLOBAL', 999, N'session-policies', @Json, @UpdatedBy);";
-        AddParam(cmd, "@Json", json);
-        AddGuidParam(cmd, "@UpdatedBy", updatedBy);
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
-    }
+    public Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default) =>
+        SetUserSessionLimitAuditedAsync(loginGuid, maxSessions, policy, updatedBy, null, null, cancellationToken);
 
     public async Task<(IReadOnlyList<Guid> EvictedSessionIds, long Epoch)> EvictOldestUserSessionsAsync(Guid loginGuid, int keepCount, CancellationToken cancellationToken = default)
     {
@@ -834,6 +805,19 @@ ORDER BY CreatedAtUtc DESC;";
             {
                 await tx.RollbackAsync(cancellationToken);
                 return (false, "Pairing code has expired.", null);
+            }
+
+            // Lock the branch row so concurrent pairing and branch link edits serialize cleanly.
+            await using (var locLock = conn.CreateCommand())
+            {
+                locLock.Transaction = tx;
+                locLock.CommandText = "SELECT Id FROM dbo.Locations WITH (UPDLOCK, HOLDLOCK) WHERE Id = @LocationId;";
+                AddIntParam(locLock, "@LocationId", request.LocationId);
+                if (await locLock.ExecuteScalarAsync(cancellationToken) is null)
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return (false, "Branch location not found.", null);
+                }
             }
 
             // Ensure LocationZones binding exists or validate matching Zone+DisplayType
@@ -1134,6 +1118,8 @@ ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END;";
         cmd.CommandText = @"
 SELECT SettingId, ScopeType, ScopeId, Revision, ConfigJson, UpdatedAtUtc, RowVersion
 FROM display.Settings
+WHERE (ScopeType = N'GLOBAL' AND ScopeId = 0)
+   OR (ScopeType IN (N'ZONE', N'LOCATION') AND ScopeId > 0)
 ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END, ScopeId;";
 
         var list = new List<DisplaySettingsRecord>();
@@ -1335,6 +1321,22 @@ WHERE ScopeType = @ScopeType AND ScopeId = @ScopeId;";
             }
         }
 
+        var deviceCounts = new Dictionary<(int LocationId, int ZoneId), (int Active, int Revoked)>();
+        await using (var dCmd = conn.CreateCommand())
+        {
+            dCmd.CommandText = @"
+SELECT LocationId, ZoneId,
+       SUM(CASE WHEN Status = N'ACTIVE' THEN 1 ELSE 0 END) AS ActiveCount,
+       SUM(CASE WHEN Status = N'REVOKED' THEN 1 ELSE 0 END) AS RevokedCount
+FROM auth.Devices
+GROUP BY LocationId, ZoneId;";
+            await using var dr = await dCmd.ExecuteReaderAsync(cancellationToken);
+            while (await dr.ReadAsync(cancellationToken))
+            {
+                deviceCounts[(dr.GetInt32(0), dr.GetInt32(1))] = (dr.GetInt32(2), dr.GetInt32(3));
+            }
+        }
+
         await using (var zCmd = conn.CreateCommand())
         {
             zCmd.CommandText = @"
@@ -1346,16 +1348,27 @@ ORDER BY LZ.LocationId, LZ.ZoneId;";
             while (await zr.ReadAsync(cancellationToken))
             {
                 var locId = zr.GetInt32(0);
+                var zoneId = zr.GetInt32(1);
                 if (locations.TryGetValue(locId, out var entry))
                 {
-                    entry.Zones.Add(new LocationZoneBinding(locId, zr.GetInt32(1), zr.GetString(2).Trim(), zr.GetString(3).Trim()));
+                    deviceCounts.TryGetValue((locId, zoneId), out var counts);
+                    var isPrimary = entry.PrimaryZoneId.HasValue && entry.PrimaryZoneId.Value == zoneId;
+                    entry.Zones.Add(new LocationZoneBinding(locId, zoneId, zr.GetString(2).Trim(), zr.GetString(3).Trim(), isPrimary, counts.Active, counts.Revoked));
                 }
             }
         }
 
         return locations
             .OrderBy(kv => kv.Key)
-            .Select(kv => new LocationSummary(kv.Key, kv.Value.Name, kv.Value.Company, kv.Value.PrimaryZoneId, kv.Value.Status, kv.Value.Zones))
+            .Select(kv => new LocationSummary(
+                kv.Key,
+                kv.Value.Name,
+                kv.Value.Company,
+                kv.Value.PrimaryZoneId,
+                kv.Value.Status,
+                kv.Value.Zones,
+                PrimaryLinkLocked: true,
+                HasPrimaryInconsistency: !kv.Value.PrimaryZoneId.HasValue || !kv.Value.Zones.Any(z => z.ZoneId == kv.Value.PrimaryZoneId.Value)))
             .ToArray();
     }
 
@@ -1596,6 +1609,22 @@ JOIN auth.Roles AS R ON UR.RoleId = R.RoleId;";
                     await tx.RollbackAsync(cancellationToken);
                     return (false, $"Username '{username}' already exists.", null);
                 }
+            }
+
+            if (request.LocationsId.HasValue)
+            {
+                if (request.LocationsId.Value <= 0 || !await LocationExistsAsync(conn, tx, request.LocationsId.Value, cancellationToken))
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return (false, $"Branch location #{request.LocationsId.Value} does not exist.", null);
+                }
+            }
+
+            var scopeError = await ValidateScopeTargetsAsync(conn, tx, request.Scopes, cancellationToken);
+            if (scopeError is not null)
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return (false, scopeError, null);
             }
 
             var newGuid = Guid.NewGuid();

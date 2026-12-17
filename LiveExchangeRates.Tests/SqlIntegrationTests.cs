@@ -1,0 +1,431 @@
+using System.Data;
+using System.Data.Common;
+using System.Text.RegularExpressions;
+using LiveExchangeRates.Models.Auth;
+using LiveExchangeRates.Repositories.Implementations;
+using LiveExchangeRates.Repositories.Interfaces;
+using LiveExchangeRates.Services.Auth;
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace LiveExchangeRates.Tests;
+
+public sealed class SqlIntegrationTests : IAsyncLifetime
+{
+    private const string LocalDbMaster = @"Server=(localdb)\MSSQLLocalDB;Database=master;Integrated Security=True;TrustServerCertificate=True;Connect Timeout=15;";
+    private readonly string _dbName = $"PpsRates_Test_{Guid.NewGuid():N}";
+    private readonly string _appUserName = $"pps_user_{Guid.NewGuid():N}"[..24];
+    private string _adminConnStr = string.Empty;
+    private string _leastPrivConnStr = string.Empty;
+    private SqlAuthRepository _repo = null!;
+
+    private Guid _superAdminId;
+    private Guid _operatorId;
+
+    public async Task InitializeAsync()
+    {
+        _adminConnStr = $@"Server=(localdb)\MSSQLLocalDB;Database={_dbName};Integrated Security=True;TrustServerCertificate=True;Pooling=False;Connect Timeout=15;";
+
+        await using (var master = new SqlConnection(LocalDbMaster))
+        {
+            await master.OpenAsync();
+            await ExecAsync(master, $"CREATE DATABASE [{_dbName}];");
+        }
+
+        await using (var db = new SqlConnection(_adminConnStr))
+        {
+            await db.OpenAsync();
+
+            // Seed minimal baseline schema matching DBRatesLiveApi before 002..010 migrations.
+            await ExecAsync(db, @"
+CREATE TABLE dbo.Zones (
+    ZoneID INT NOT NULL PRIMARY KEY,
+    ZoneName NVARCHAR(100) NOT NULL,
+    DisplayType NVARCHAR(100) NULL,
+    Status INT NOT NULL DEFAULT 1,
+    BIDAED DECIMAL(18, 6) NOT NULL DEFAULT 3.67,
+    ASKAED DECIMAL(18, 6) NOT NULL DEFAULT 3.63,
+    BIDPKR DECIMAL(18, 6) NOT NULL DEFAULT 76.1,
+    ASKPKR DECIMAL(18, 6) NOT NULL DEFAULT 76.3,
+    TTRATE DECIMAL(18, 6) NOT NULL DEFAULT 286.0,
+    RateSettings NVARCHAR(MAX) NULL,
+    UpdatTime DATETIME NULL
+);
+CREATE TABLE dbo.Locations (
+    Id INT NOT NULL PRIMARY KEY,
+    Location NVARCHAR(200) NOT NULL,
+    Company NVARCHAR(200) NULL,
+    ZoneId INT NULL,
+    CreatedOn DATETIME2(3) NULL,
+    Status INT NULL
+);
+CREATE TABLE dbo.LoginUsers (
+    LoginGUID UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+    LoginUser NVARCHAR(100) NOT NULL,
+    LoginName NVARCHAR(200) NULL,
+    LocationsId INT NULL,
+    DisplayPass NVARCHAR(200) NULL,
+    Status INT NULL,
+    CreatedOn DATETIME2(3) NULL,
+    LoginOn DATETIME2(3) NULL
+);");
+
+            foreach (var sp in new[] { "GetLiveRates", "GetZones", "GetLiveRatesByZoneid", "GetZoneSettingsByZoneid", "UpdateSettingsByZoneid" })
+            {
+                await ExecAsync(db, $"CREATE PROCEDURE dbo.{sp} AS BEGIN SET NOCOUNT ON; SELECT 1; END;");
+            }
+
+            // Seed 3 zones across display types + 1 branch + 1 initial SuperAdmin
+            await ExecAsync(db, @"
+INSERT INTO dbo.Zones (ZoneID, ZoneName, DisplayType) VALUES
+(1, N'PUNJAB', N'CUSTOMER-DISPLAY'),
+(2, N'KARACHI', N'LOCATION-DISPLAY'),
+(3, N'ISLAMABAD', N'LOCATION-DISPLAY'),
+(4, N'LAHORE', N'CUSTOMER-DISPLAY');
+INSERT INTO dbo.Locations (Id, Location, Company, ZoneId, CreatedOn, Status)
+VALUES (1, N'Islamabad Blue Area', N'Pakistan Currency Exchange', 1, SYSUTCDATETIME(), 1);");
+
+            var migrationsDir = FindMigrationsDir();
+            foreach (var file in Directory.GetFiles(migrationsDir, "*.sql").OrderBy(Path.GetFileName, StringComparer.Ordinal))
+            {
+                var name = Path.GetFileName(file);
+                if (name.StartsWith("000_", StringComparison.Ordinal) || name.StartsWith("001_", StringComparison.Ordinal))
+                    continue;
+                var sql = await File.ReadAllTextAsync(file);
+                await ExecBatchesAsync(db, sql);
+            }
+
+            // Create least-privilege database user (NO db_owner, NO direct DELETE on dbo.LoginUsers)
+            await ExecAsync(db, $@"
+CREATE USER [{_appUserName}] WITHOUT LOGIN;
+ALTER ROLE pps_read_role ADD MEMBER [{_appUserName}];
+ALTER ROLE pps_write_role ADD MEMBER [{_appUserName}];");
+        }
+
+        _leastPrivConnStr = _adminConnStr;
+        _repo = new SqlAuthRepository(new ImpersonatedLocalDbFactory(_adminConnStr, _appUserName));
+
+        // Seed SuperAdmin + Operator via SqlAuthRepository / SQL
+        _superAdminId = await SeedUserAsync("SPCE_SUPER", "Super Admin", [RoleNames.SuperAdmin], [new("ALL", null, null)], null);
+        _operatorId = await SeedUserAsync("OP_ALICE", "Alice Operator", [RoleNames.ZoneManager], [new("ZONE", 1, null)], 1);
+    }
+
+    public async Task DisposeAsync()
+    {
+        try
+        {
+            await using var master = new SqlConnection(LocalDbMaster);
+            await master.OpenAsync();
+            await ExecAsync(master, $@"
+IF DB_ID(N'{_dbName}') IS NOT NULL
+BEGIN
+    ALTER DATABASE [{_dbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [{_dbName}];
+END");
+        }
+        catch
+        {
+            // Ignore cleanup errors on disposable LocalDB
+        }
+    }
+
+    [Fact]
+    public async Task LeastPrivilegeIdentity_CannotDeleteLoginUsersDirectly_ButDeletesViaStoredProcedure()
+    {
+        // Direct DELETE on dbo.LoginUsers MUST fail under pps_read_role + pps_write_role
+        await using (var conn = await new ImpersonatedLocalDbFactory(_leastPrivConnStr, _appUserName).CreateOpenWriteConnectionAsync())
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM dbo.LoginUsers WHERE LoginGUID = @Id;";
+            var p = cmd.CreateParameter(); p.ParameterName = "@Id"; p.DbType = DbType.Guid; p.Value = _operatorId; cmd.Parameters.Add(p);
+            await Assert.ThrowsAsync<SqlException>(() => cmd.ExecuteNonQueryAsync());
+        }
+
+        // Seed disposable user with session, limit in GLOBAL:999, custom role grant, and prior audit log
+        var tempUserId = await SeedUserAsync("TEMP_DEL", "Temp Delete", [RoleNames.Auditor], [new("ALL", null, null)], null);
+        await _repo.SetUserSessionLimitAuditedAsync(tempUserId, 2, "evict_oldest", _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        await _repo.SetUserSessionLimitAuditedAsync(_operatorId, 3, "block_new", _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        await _repo.CreateSessionAsync(tempUserId, new byte[32], "csrf-temp", Guid.NewGuid(), DateTime.UtcNow.AddHours(1), DateTime.UtcNow.AddHours(4), "127.0.0.1", "TestUA");
+
+        var snap = await _repo.GetUserAccessSnapshotAsync(tempUserId);
+        Assert.NotNull(snap);
+
+        // Wrong confirmation username -> 400
+        var badConfirm = await _repo.DeleteUserAtomicallyAsync(tempUserId, "WRONG_USER", snap!.AccountEtag, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(400, badConfirm.StatusCode);
+
+        // Self-delete -> 403
+        var superSnap = await _repo.GetUserAccessSnapshotAsync(_superAdminId);
+        var selfDel = await _repo.DeleteUserAtomicallyAsync(_superAdminId, "SPCE_SUPER", superSnap!.AccountEtag, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(403, selfDel.StatusCode);
+
+        // Last active SuperAdmin cannot be deleted -> 409
+        var lastAdminDel = await _repo.DeleteUserAtomicallyAsync(_superAdminId, "SPCE_SUPER", superSnap.AccountEtag, _operatorId, "OP_ALICE", "127.0.0.1");
+        Assert.Equal(409, lastAdminDel.StatusCode);
+
+        // Valid least-privilege delete succeeds, cleans up GLOBAL:999 for tempUser only, and keeps audit history
+        var okDel = await _repo.DeleteUserAtomicallyAsync(tempUserId, "TEMP_DEL", snap.AccountEtag, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, okDel.StatusCode);
+        Assert.Null(await _repo.GetUserAccessSnapshotAsync(tempUserId));
+
+        var limits = await _repo.GetAllUserSessionLimitsAsync();
+        Assert.False(limits.ContainsKey(tempUserId));
+        Assert.True(limits.ContainsKey(_operatorId));
+
+        var audits = await _repo.GetAuditLogAsync(50, "USER", default, tempUserId.ToString());
+        Assert.Contains(audits, a => a.Action == "USER_DELETED");
+        Assert.Contains(audits, a => a.Action == "SESSION_LIMIT_UPDATED");
+    }
+
+    [Fact]
+    public async Task ConcurrentUserEdits_SerializeConflicts_AndPreserveIndependentProfileAndLimits()
+    {
+        var snap = await _repo.GetUserAccessSnapshotAsync(_operatorId);
+        Assert.NotNull(snap);
+
+        // 1. Parallel UpdateUserAccessAsync with same ETag -> 1 succeeds (200), 1 fails (412)
+        var t1 = _repo.UpdateUserAccessAsync(
+            _operatorId,
+            new UpdateUserAccessRequest([RoleNames.ZoneManager], [new("ZONE", 1, null), new("ZONE", 2, null)], 1, []),
+            snap!.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        var t2 = _repo.UpdateUserAccessAsync(
+            _operatorId,
+            new UpdateUserAccessRequest([RoleNames.Auditor], [new("ALL", null, null)], null, []),
+            snap.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        var results = await Task.WhenAll(t1, t2);
+        Assert.Single(results, r => r.StatusCode == 200);
+        Assert.Single(results, r => r.StatusCode == 412);
+
+        // 2. Parallel Access vs Status with same ETag -> 1 succeeds (200), 1 fails (412)
+        var fresh = await _repo.GetUserAccessSnapshotAsync(_operatorId);
+        var accTask = _repo.UpdateUserAccessAsync(
+            _operatorId,
+            new UpdateUserAccessRequest([RoleNames.TreasuryAdmin], [new("ALL", null, null)], null, []),
+            fresh!.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        var statusTask = _repo.UpdateUserStatusAsync(
+            _operatorId,
+            0,
+            fresh.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        var accStatusResults = await Task.WhenAll(accTask, statusTask);
+        Assert.Single(accStatusResults, r => r.StatusCode == 200);
+        Assert.Single(accStatusResults, r => r.StatusCode == 412);
+
+        // 3. Profile save uses independent ProfileEtag and preserves assignments
+        var afterAccess = await _repo.GetUserAccessSnapshotAsync(_operatorId);
+        var profSave = await _repo.UpdateUserProfileAsync(
+            _operatorId,
+            new UpdateUserProfileRequest("OP_ALICE_RENAMED", "Alice Renamed"),
+            afterAccess!.ProfileEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(200, profSave.StatusCode);
+        Assert.Equal(afterAccess.AccessVersion, profSave.Snapshot!.AccessVersion);
+        Assert.Equal(afterAccess.BuiltInRoles, profSave.Snapshot.BuiltInRoles);
+
+        // 4. Parallel session limits for two different users do not overwrite each other in GLOBAL:999
+        var u2 = await SeedUserAsync("OP_BOB", "Bob", [RoleNames.BranchStaff], [new("LOCATION", null, 1)], 1);
+        await Task.WhenAll(
+            _repo.SetUserSessionLimitAuditedAsync(_operatorId, 4, "evict_oldest", _superAdminId, "SPCE_SUPER", "127.0.0.1"),
+            _repo.SetUserSessionLimitAuditedAsync(u2, 2, "block_new", _superAdminId, "SPCE_SUPER", "127.0.0.1"));
+        var limits = await _repo.GetAllUserSessionLimitsAsync();
+        Assert.Equal(4, limits[_operatorId].MaxSessions);
+        Assert.Equal(2, limits[u2].MaxSessions);
+
+        // 5. GLOBAL:999 never leaks from GetAllDisplaySettingsAsync
+        var displayRows = await _repo.GetAllDisplaySettingsAsync();
+        Assert.DoesNotContain(displayRows, r => r.ScopeType == "GLOBAL" && r.ScopeId == 999);
+    }
+
+    [Fact]
+    public async Task CustomRoleRevisions_EnforceConcurrencyDisabledChecksAndInUseDelete()
+    {
+        var created = await _repo.SaveCustomRoleAsync(0, "DeskViewer", "Read only", true, ["pricing.read"], null, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, created.StatusCode);
+        var role = created.Role!;
+
+        // Edit role -> revision changes
+        var edited = await _repo.SaveCustomRoleAsync(role.Id, "DeskViewer", "Updated", true, ["pricing.read", "devices.read"], Convert.FromBase64String(role.Revision.Trim('"')[5..]), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, edited.StatusCode);
+
+        // Attaching grant with stale revision -> 412
+        var snap = await _repo.GetUserAccessSnapshotAsync(_operatorId);
+        var staleAttach = await _repo.UpdateUserAccessAsync(
+            _operatorId,
+            new UpdateUserAccessRequest(snap!.BuiltInRoles, snap.Scopes, snap.LocationsId, [new(role.Id, "ZONE", 1, role.Revision)]),
+            snap.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(412, staleAttach.StatusCode);
+
+        // Attach with current revision -> 200
+        var freshAttach = await _repo.UpdateUserAccessAsync(
+            _operatorId,
+            new UpdateUserAccessRequest(snap.BuiltInRoles, snap.Scopes, snap.LocationsId, [new(role.Id, "ZONE", 1, edited.Role!.Revision)]),
+            snap.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(200, freshAttach.StatusCode);
+
+        // Deleting assigned role -> 409 ROLE_IN_USE
+        var delAssigned = await _repo.DeleteCustomRoleAsync(role.Id, Convert.FromBase64String(edited.Role.Revision.Trim('"')[5..]), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, delAssigned.StatusCode);
+
+        // Disable role -> cannot add to another user (409), but existing user can remove disabled grant (200)
+        var disabled = await _repo.SaveCustomRoleAsync(role.Id, "DeskViewer", "Updated", false, ["pricing.read", "devices.read"], Convert.FromBase64String(edited.Role.Revision.Trim('"')[5..]), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, disabled.StatusCode);
+
+        var superSnap = await _repo.GetUserAccessSnapshotAsync(_superAdminId);
+        var addDisabled = await _repo.UpdateUserAccessAsync(
+            _superAdminId,
+            new UpdateUserAccessRequest(superSnap!.BuiltInRoles, superSnap.Scopes, superSnap.LocationsId, [new(role.Id, "ALL", 0, disabled.Role!.Revision)]),
+            superSnap.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(409, addDisabled.StatusCode);
+
+        var opSnap = await _repo.GetUserAccessSnapshotAsync(_operatorId);
+        var removeDisabled = await _repo.UpdateUserAccessAsync(
+            _operatorId,
+            new UpdateUserAccessRequest(opSnap!.BuiltInRoles, opSnap.Scopes, opSnap.LocationsId, []),
+            opSnap.AccessEtag,
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(200, removeDisabled.StatusCode);
+
+        // Now unassigned role can be deleted
+        var delUnassigned = await _repo.DeleteCustomRoleAsync(role.Id, Convert.FromBase64String(disabled.Role.Revision.Trim('"')[5..]), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, delUnassigned.StatusCode);
+    }
+
+    [Fact]
+    public async Task BranchLinks_EnforcePrimaryLockExplicitReplaceAndDeviceProtection()
+    {
+        // Create branch atomically inserts branch + primary link
+        var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Lahore Mall", "PCE", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, created.StatusCode);
+        var branchId = created.Location!.Id;
+        Assert.Single(created.Location.Zones);
+        Assert.True(created.Location.Zones[0].IsPrimary);
+
+        // Existing branch rename/primary change is locked
+        var lockedEdit = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(branchId, "Lahore Renamed", "PCE", 4, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, lockedEdit.StatusCode);
+
+        // Primary link cannot be unlinked
+        var unlinkPrimary = await _repo.RemoveLocationZoneSafelyAsync(branchId, 1, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, unlinkPrimary.StatusCode);
+
+        // Add secondary display-type link (LOCATION-DISPLAY -> Zone 2)
+        var addLink = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, addLink.StatusCode);
+
+        // Repeating same link is harmless no-op
+        var repeatLink = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, repeatLink.StatusCode);
+        Assert.True(repeatLink.NoOp);
+
+        // Implicit replace without expectedZoneId -> 409 IMPLICIT_REPLACE_BLOCKED
+        var implicitReplace = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, implicitReplace.StatusCode);
+        Assert.Equal("IMPLICIT_REPLACE_BLOCKED", implicitReplace.Code);
+
+        // Explicit replace with wrong expectedZoneId -> 409 STALE_BRANCH_LINK
+        var staleReplace = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, "LOCATION-DISPLAY", 99), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, staleReplace.StatusCode);
+
+        // Explicit replace with correct expectedZoneId -> 200
+        var explicitReplace = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, "LOCATION-DISPLAY", 2), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, explicitReplace.StatusCode);
+
+        // Pair and revoke a TV against (branchId, 3) -> unlink and replace must BOTH stay blocked (409)
+        var pairing = await _repo.StartDevicePairingAsync("Lobby TV", null, DateTime.UtcNow.AddMinutes(10));
+        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 3, "LOCATION-DISPLAY", "Lobby TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
+        Assert.True(approved.Ok);
+        var (revoked, _) = await _repo.RevokeDeviceAsync(approved.Device!.DeviceId, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.True(revoked);
+
+        var blockedByRevoked = await _repo.RemoveLocationZoneSafelyAsync(branchId, 3, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, blockedByRevoked.StatusCode);
+        Assert.Equal("LINK_REFERENCED_BY_DEVICES", blockedByRevoked.Code);
+
+        // Add & cleanly unlink an unused secondary link on branch 1
+        var addB1 = await _repo.AssignLocationZoneSafelyAsync(1, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, addB1.StatusCode);
+        var unlinkB1 = await _repo.RemoveLocationZoneSafelyAsync(1, 2, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, unlinkB1.StatusCode);
+    }
+
+    private async Task<Guid> SeedUserAsync(string username, string displayName, IReadOnlyList<string> roles, IReadOnlyList<UserScopeEntry> scopes, int? locationId)
+    {
+        var (ok, err, user) = await _repo.CreateUserAsync(
+            new CreateUserRequest(username, displayName, "StrongPass!2026", locationId, roles, scopes),
+            PasswordHasher.Hash("StrongPass!2026"),
+            null,
+            "seed",
+            "127.0.0.1");
+        Assert.True(ok, err);
+        return user!.LoginGuid;
+    }
+
+    private static string FindMigrationsDir()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "sql", "migrations");
+            if (Directory.Exists(candidate)) return candidate;
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate sql/migrations directory.");
+    }
+
+    private static async Task ExecAsync(SqlConnection conn, string sql)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task ExecBatchesAsync(SqlConnection conn, string script)
+    {
+        var batches = Regex.Split(script, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        foreach (var batch in batches)
+        {
+            if (string.IsNullOrWhiteSpace(batch)) continue;
+            await ExecAsync(conn, batch);
+        }
+    }
+
+    private sealed class ImpersonatedLocalDbFactory(string connectionString, string userName) : ISqlConnectionFactory
+    {
+        public Task<DbConnection> CreateOpenConnectionAsync(CancellationToken cancellationToken = default) => OpenAsUserAsync(cancellationToken);
+        public Task<DbConnection> CreateOpenWriteConnectionAsync(CancellationToken cancellationToken = default) => OpenAsUserAsync(cancellationToken);
+
+        private async Task<DbConnection> OpenAsUserAsync(CancellationToken ct)
+        {
+            var conn = new SqlConnection(connectionString);
+            await conn.OpenAsync(ct);
+            await using var imp = conn.CreateCommand();
+            imp.CommandText = $"EXECUTE AS USER = N'{userName.Replace("'", "''")}';";
+            await imp.ExecuteNonQueryAsync(ct);
+            return conn;
+        }
+    }
+}

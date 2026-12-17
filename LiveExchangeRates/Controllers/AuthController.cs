@@ -162,6 +162,11 @@ public sealed class AuthController : ControllerBase
             csrfToken,
             totpEnabled = user.TotpEnabled,
             totpEnrollmentRequired,
+            capabilities = new
+            {
+                adminAccessReadOnly = _options.AdminAccessReadOnly && (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Auditor)),
+                permanentUserDeletion = _options.AllowPermanentUserDeletion && user.Roles.Contains(RoleNames.SuperAdmin)
+            },
             principal = new
             {
                 isDevice = false,
@@ -241,6 +246,11 @@ public sealed class AuthController : ControllerBase
             csrfToken = principal.CsrfToken,
             totpEnabled = principal.TotpEnabled,
             totpEnrollmentRequired,
+            capabilities = new
+            {
+                adminAccessReadOnly = !principal.IsDevice && _options.AdminAccessReadOnly && principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Auditor),
+                permanentUserDeletion = !principal.IsDevice && _options.AllowPermanentUserDeletion && principal.IsInRole(RoleNames.SuperAdmin)
+            },
             principal = new
             {
                 isDevice = principal.IsDevice,
