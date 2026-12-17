@@ -76,6 +76,9 @@ public static class DisplayConfiguration
                 "motionStyle" => value?.ToString() is "full" or "subtle" or "reduced",
                 "displayProfile" => value?.ToString() is "compact24" or "compact32" or "standard",
                 "sideVisualMode" => value?.ToString() is "graph" or "globe" or "both",
+                "theme" => value?.ToString() is "light" or "dark" or "dynamic" or "system",
+                "dynamicLightStart" or "dynamicLightEnd" => value is JsonValue hv && hv.TryGetValue<string>(out var hhmm)
+                    && System.Text.RegularExpressions.Regex.IsMatch(hhmm, "^([01][0-9]|2[0-3]):[0-5][0-9]$"),
                 "tickerFooterText" => Text(value, 140),
                 "ppsSupportPhones" => Text(value, 120),
                 "graphDefaultSymbol" => Symbol(value),
