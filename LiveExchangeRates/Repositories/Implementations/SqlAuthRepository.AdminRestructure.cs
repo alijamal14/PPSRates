@@ -942,7 +942,7 @@ WHERE LoginGUID = @Guid;";
         cmd.CommandText = includeDistinctCounts
             ? @"
 SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), C.Enabled, C.Revision,
-       (SELECT STRING_AGG(P.PermissionKey, N',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
+       (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
        (SELECT COUNT(DISTINCT LoginGUID) FROM (
             SELECT RS.LoginGUID FROM auth.RoleScopes AS RS WHERE RS.RoleId = R.RoleId
             UNION
@@ -953,7 +953,7 @@ JOIN auth.CustomRoles AS C ON C.RoleId = R.RoleId
 ORDER BY R.RoleName;"
             : @"
 SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), C.Enabled, C.Revision,
-       (SELECT STRING_AGG(P.PermissionKey, N',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
+       (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
        0 AS AssigneeCount
 FROM auth.Roles AS R
 JOIN auth.CustomRoles AS C ON C.RoleId = R.RoleId
@@ -1393,12 +1393,12 @@ DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
     {
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT ZoneID, ISNULL(ZoneName, N''), DisplayType FROM dbo.Zones ORDER BY ZoneID;";
+        cmd.CommandText = "SELECT ZoneID, ISNULL(ZoneName, N''), DisplayType, ISNULL(Status, 1) FROM dbo.Zones ORDER BY ZoneID;";
         var list = new List<ZoneCatalogItem>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await r.ReadAsync(cancellationToken))
         {
-            list.Add(new ZoneCatalogItem(r.GetInt32(0), r.GetString(1).Trim(), r.GetString(2).Trim()));
+            list.Add(new ZoneCatalogItem(r.GetInt32(0), r.GetString(1).Trim(), r.GetString(2).Trim(), r.GetInt32(3)));
         }
         return list;
     }
@@ -1774,5 +1774,115 @@ SELECT
         AddIntParam(cmd, "@LocationId", locationId);
         AddIntParam(cmd, "@ZoneId", zoneId);
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) > 0;
+    }
+
+    public async Task<ZoneMutationResult> CreateZoneAsync(
+        CreateZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var sp = conn.CreateCommand();
+        sp.CommandText = "admin.CreateZone";
+        sp.CommandType = CommandType.StoredProcedure;
+        AddParam(sp, "@ZoneName", request.ZoneName.Trim());
+        AddParam(sp, "@DisplayType", request.DisplayType.Trim().ToUpperInvariant());
+        AddIntParam(sp, "@Status", request.Status == 0 ? 0 : 1);
+        AddNullableIntParam(sp, "@CopyFromZoneId", request.CopyFromZoneId);
+        AddNullableGuidParam(sp, "@ActorLoginGUID", actorGuid);
+        AddParam(sp, "@ActorUsername", actorUsername);
+        AddParam(sp, "@IpAddress", ipAddress);
+
+        await using var r = await sp.ExecuteReaderAsync(cancellationToken);
+        if (!await r.ReadAsync(cancellationToken))
+        {
+            return new ZoneMutationResult(500, "ZONE_CREATE_FAILED", "Unexpected empty response from admin.CreateZone.");
+        }
+
+        var statusCode = r.GetInt32(0);
+        var code = r.GetString(1);
+        var message = r.GetString(2);
+        if (statusCode != 200)
+        {
+            return new ZoneMutationResult(statusCode, code, message);
+        }
+
+        var zone = new ZoneCatalogItem(
+            r.GetInt32(3),
+            r.GetString(4).Trim(),
+            r.GetString(5).Trim(),
+            r.GetInt32(6));
+        return new ZoneMutationResult(200, code, message, zone);
+    }
+
+    public async Task<ZoneMutationResult> UpdateZoneAsync(
+        int zoneId,
+        UpdateZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var sp = conn.CreateCommand();
+        sp.CommandText = "admin.UpdateZone";
+        sp.CommandType = CommandType.StoredProcedure;
+        AddIntParam(sp, "@ZoneId", zoneId);
+        AddParam(sp, "@ZoneName", request.ZoneName.Trim());
+        AddParam(sp, "@DisplayType", string.IsNullOrWhiteSpace(request.DisplayType) ? null : request.DisplayType.Trim().ToUpperInvariant());
+        AddIntParam(sp, "@Status", request.Status == 0 ? 0 : 1);
+        AddNullableGuidParam(sp, "@ActorLoginGUID", actorGuid);
+        AddParam(sp, "@ActorUsername", actorUsername);
+        AddParam(sp, "@IpAddress", ipAddress);
+
+        await using var r = await sp.ExecuteReaderAsync(cancellationToken);
+        if (!await r.ReadAsync(cancellationToken))
+        {
+            return new ZoneMutationResult(500, "ZONE_UPDATE_FAILED", "Unexpected empty response from admin.UpdateZone.");
+        }
+
+        var statusCode = r.GetInt32(0);
+        var code = r.GetString(1);
+        var message = r.GetString(2);
+        if (statusCode != 200)
+        {
+            return new ZoneMutationResult(statusCode, code, message);
+        }
+
+        var zone = new ZoneCatalogItem(
+            r.GetInt32(3),
+            r.GetString(4).Trim(),
+            r.GetString(5).Trim(),
+            r.GetInt32(6));
+        return new ZoneMutationResult(200, code, message, zone);
+    }
+
+    public async Task<ZoneMutationResult> DeleteZoneAsync(
+        int zoneId,
+        string? expectedZoneName,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var sp = conn.CreateCommand();
+        sp.CommandText = "admin.DeleteZone";
+        sp.CommandType = CommandType.StoredProcedure;
+        AddIntParam(sp, "@ZoneId", zoneId);
+        AddParam(sp, "@ExpectedZoneName", string.IsNullOrWhiteSpace(expectedZoneName) ? null : expectedZoneName.Trim());
+        AddNullableGuidParam(sp, "@ActorLoginGUID", actorGuid);
+        AddParam(sp, "@ActorUsername", actorUsername);
+        AddParam(sp, "@IpAddress", ipAddress);
+
+        await using var r = await sp.ExecuteReaderAsync(cancellationToken);
+        if (!await r.ReadAsync(cancellationToken))
+        {
+            return new ZoneMutationResult(500, "ZONE_DELETE_FAILED", "Unexpected empty response from admin.DeleteZone.");
+        }
+
+        return new ZoneMutationResult(r.GetInt32(0), r.GetString(1), r.GetString(2));
     }
 }

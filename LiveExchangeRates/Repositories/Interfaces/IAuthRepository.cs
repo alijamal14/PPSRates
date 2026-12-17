@@ -256,4 +256,30 @@ public interface IAuthRepository
         string? ipAddress,
         CancellationToken cancellationToken = default) =>
         SetUserSessionLimitAsync(loginGuid, maxSessions, policy, updatedBy, cancellationToken);
+
+    Task<ZoneMutationResult> CreateZoneAsync(
+        CreateZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<ZoneMutationResult> UpdateZoneAsync(
+        int zoneId,
+        UpdateZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<ZoneMutationResult> DeleteZoneAsync(
+        int zoneId,
+        string? expectedZoneName,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
 }

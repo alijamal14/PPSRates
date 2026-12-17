@@ -2,6 +2,7 @@ using LiveExchangeRates.Models.Auth;
 using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Repositories.Interfaces;
 using LiveExchangeRates.Services.Auth;
+using LiveExchangeRates.Services.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 
@@ -15,15 +16,18 @@ public sealed class AdminDirectoryController : ControllerBase
     private readonly IAuthRepository _authRepo;
     private readonly IRevocationEpochTracker _epochTracker;
     private readonly LiveDisplayOptions _options;
+    private readonly ILiveDisplaySnapshotStore? _snapshotStore;
 
     public AdminDirectoryController(
         IAuthRepository authRepo,
         IRevocationEpochTracker epochTracker,
-        IOptions<LiveDisplayOptions>? options = null)
+        IOptions<LiveDisplayOptions>? options = null,
+        ILiveDisplaySnapshotStore? snapshotStore = null)
     {
         _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
         _epochTracker = epochTracker ?? throw new ArgumentNullException(nameof(epochTracker));
         _options = options?.Value ?? new LiveDisplayOptions();
+        _snapshotStore = snapshotStore;
     }
 
     private IActionResult? ReadOnlyPausedResult() =>
@@ -138,6 +142,90 @@ public sealed class AdminDirectoryController : ControllerBase
         if (res.StatusCode != 200)
         {
             return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        return Ok(new { ok = true, message = res.Message });
+    }
+
+    [HttpPost("zones")]
+    public async Task<IActionResult> CreateZone([FromBody] CreateZoneRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (request is null || string.IsNullOrWhiteSpace(request.ZoneName) || string.IsNullOrWhiteSpace(request.DisplayType))
+        {
+            return BadRequest(new { ok = false, error = "ZoneName and DisplayType are required." });
+        }
+
+        var res = await _authRepo.CreateZoneAsync(request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        if (_snapshotStore is not null)
+        {
+            await _snapshotStore.RefreshZonesAsync(cancellationToken);
+            if (res.Zone is not null)
+            {
+                await _snapshotStore.RefreshZoneAsync(res.Zone.ZoneId, cancellationToken);
+            }
+        }
+
+        return Ok(new { ok = true, message = res.Message, zone = res.Zone });
+    }
+
+    [HttpPut("zones/{zoneId:int}")]
+    public async Task<IActionResult> UpdateZone(int zoneId, [FromBody] UpdateZoneRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (request is null || string.IsNullOrWhiteSpace(request.ZoneName))
+        {
+            return BadRequest(new { ok = false, error = "ZoneName is required." });
+        }
+
+        var res = await _authRepo.UpdateZoneAsync(zoneId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        if (_snapshotStore is not null)
+        {
+            await _snapshotStore.RefreshZonesAsync(cancellationToken);
+            await _snapshotStore.RefreshZoneAsync(zoneId, cancellationToken);
+        }
+
+        return Ok(new { ok = true, message = res.Message, zone = res.Zone });
+    }
+
+    [HttpDelete("zones/{zoneId:int}")]
+    public async Task<IActionResult> DeleteZone(int zoneId, [FromQuery] string? confirmName = null, CancellationToken cancellationToken = default)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var res = await _authRepo.DeleteZoneAsync(zoneId, confirmName, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        if (_snapshotStore is not null)
+        {
+            await _snapshotStore.RefreshZonesAsync(cancellationToken);
         }
 
         return Ok(new { ok = true, message = res.Message });

@@ -201,7 +201,7 @@ public sealed record LocationSummary(
     bool PrimaryLinkLocked = true,
     bool HasPrimaryInconsistency = false);
 
-public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, string DisplayType);
+public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, string DisplayType, int Status = 1);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpsertLocationRequest(int? Id, string Location, string Company, int? PrimaryZoneId, int Status);
@@ -391,3 +391,15 @@ public sealed record OperationResult(
     string? ETag = null,
     bool NoOp = false,
     long? NewEpoch = null);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record CreateZoneRequest(string ZoneName, string DisplayType, int Status = 1, int? CopyFromZoneId = null);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateZoneRequest(string ZoneName, string? DisplayType = null, int Status = 1);
+
+public sealed record ZoneMutationResult(
+    int StatusCode,
+    string Code,
+    string Message,
+    ZoneCatalogItem? Zone = null);

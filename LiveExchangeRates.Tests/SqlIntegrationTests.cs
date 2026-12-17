@@ -372,6 +372,94 @@ END");
         Assert.Equal(200, unlinkB1.StatusCode);
     }
 
+    [Fact]
+    public async Task CustomRoles_StringAggCatalog_SucceedsWithoutTypeMismatch()
+    {
+        var created = await _repo.SaveCustomRoleAsync(
+            roleId: 0,
+            name: "Pricing Checker",
+            description: "Inspect pricing & display",
+            enabled: true,
+            permissions: new[] { "pricing.read", "pricing.write", "display.read" },
+            expectedRevision: null,
+            actorGuid: _superAdminId,
+            actorUsername: "SPCE_SUPER",
+            ipAddress: "127.0.0.1");
+        Assert.Equal(200, created.StatusCode);
+        Assert.NotNull(created.Role);
+
+        var catalogNoCounts = await _repo.GetCustomRolesCatalogAsync(includeDistinctCounts: false);
+        Assert.Contains(catalogNoCounts, r => r.Name == "Pricing Checker" && r.Permissions.Contains("pricing.read"));
+
+        var catalogWithCounts = await _repo.GetCustomRolesCatalogAsync(includeDistinctCounts: true);
+        Assert.Contains(catalogWithCounts, r => r.Name == "Pricing Checker" && r.Permissions.Contains("display.read") && r.DistinctAssigneeCount == 0);
+    }
+
+    [Fact]
+    public async Task ZonesCrud_LeastPrivilege_CreateUpdateDeleteAndGuardsWork()
+    {
+        // Create zone cloning defaults from zone #1
+        var created = await _repo.CreateZoneAsync(
+            new CreateZoneRequest("PCE-CUSTOMER-DISPLAY-ISLAMABAD-ZONE", "CUSTOMER-DISPLAY", 1, CopyFromZoneId: 1),
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(200, created.StatusCode);
+        Assert.NotNull(created.Zone);
+        var newId = created.Zone!.ZoneId;
+        Assert.Equal("PCE-CUSTOMER-DISPLAY-ISLAMABAD-ZONE", created.Zone.ZoneName);
+        Assert.Equal("CUSTOMER-DISPLAY", created.Zone.DisplayType);
+        Assert.Equal(1, created.Zone.Status);
+
+        // Duplicate name rejected (409 DUPLICATE_ZONE)
+        var dup = await _repo.CreateZoneAsync(
+            new CreateZoneRequest("pce-customer-display-islamabad-zone", "LOCATION-DISPLAY", 1, null),
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(409, dup.StatusCode);
+        Assert.Equal("DUPLICATE_ZONE", dup.Code);
+
+        // Update unlinked zone: rename + switch DisplayType + disable -> 200
+        var updated = await _repo.UpdateZoneAsync(
+            newId,
+            new UpdateZoneRequest("PCE-LOCATION-DISPLAY-ISLAMABAD-HUB", "LOCATION-DISPLAY", 0),
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(200, updated.StatusCode);
+        Assert.Equal("PCE-LOCATION-DISPLAY-ISLAMABAD-HUB", updated.Zone!.ZoneName);
+        Assert.Equal("LOCATION-DISPLAY", updated.Zone.DisplayType);
+        Assert.Equal(0, updated.Zone.Status);
+
+        var catalog = await _repo.GetZoneCatalogAsync();
+        Assert.Contains(catalog, z => z.ZoneId == newId && z.ZoneName == "PCE-LOCATION-DISPLAY-ISLAMABAD-HUB" && z.Status == 0);
+
+        // Referenced zone (#1) cannot change DisplayType (409) or be deleted (409 ZONE_IN_USE)
+        var lockDt = await _repo.UpdateZoneAsync(
+            1,
+            new UpdateZoneRequest("PUNJAB", "LOCATION-DISPLAY", 1),
+            _superAdminId,
+            "SPCE_SUPER",
+            "127.0.0.1");
+        Assert.Equal(409, lockDt.StatusCode);
+        Assert.Equal("ZONE_DISPLAY_TYPE_LOCKED", lockDt.Code);
+
+        var inUseDel = await _repo.DeleteZoneAsync(1, null, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, inUseDel.StatusCode);
+        Assert.Equal("ZONE_IN_USE", inUseDel.Code);
+
+        // Cleanly delete unlinked new zone (with wrong confirm -> 400, then exact confirm -> 200)
+        var wrongConfirm = await _repo.DeleteZoneAsync(newId, "WRONG-NAME", _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(400, wrongConfirm.StatusCode);
+
+        var deleted = await _repo.DeleteZoneAsync(newId, "PCE-LOCATION-DISPLAY-ISLAMABAD-HUB", _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, deleted.StatusCode);
+
+        var missing = await _repo.DeleteZoneAsync(newId, null, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(404, missing.StatusCode);
+    }
+
     private async Task<Guid> SeedUserAsync(string username, string displayName, IReadOnlyList<string> roles, IReadOnlyList<UserScopeEntry> scopes, int? locationId)
     {
         var (ok, err, user) = await _repo.CreateUserAsync(
