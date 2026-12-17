@@ -19,6 +19,30 @@ namespace LiveExchangeRates.Tests;
 
 public sealed class AuthAndRbacTests
 {
+    [Fact]
+    public void GlobalReadCannotExpandScopedWrites()
+    {
+        var p = new PpsPrincipal { Grants = [new("pricing.read","ALL",0),
+            new("pricing.write","ZONE",7),new("display.publish","LOCATION",4)] };
+        Assert.True(p.CanViewZone(8));
+        Assert.True(p.CanManageZonePricing(7));
+        Assert.False(p.CanManageZonePricing(8));
+        Assert.True(p.CanEditDisplaySettings("LOCATION",4));
+        Assert.False(p.CanEditDisplaySettings("ZONE",4));
+        Assert.False(p.CanEditDisplaySettings("GLOBAL",0));
+    }
+
+    [Fact]
+    public void LocationGrantDoesNotManageSiblingDevices()
+    {
+        var p = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.ZoneManager},
+            AllowedLocationIds = new HashSet<int>{2}, AllowedZoneIds = new HashSet<int>{3},
+            Scopes = [new("LOCATION",null,2)] };
+        Assert.True(p.CanManageDeviceLocation(2,3));
+        Assert.False(p.CanManageDeviceLocation(1,3));
+        Assert.False(p.CanManageZonePricing(3));
+    }
+
     private const string SampleRatesJson =
         """[{"SYMBOL":"PKR","BID":"276.170900","ASK":"277.010000","BID PKR":"276.170900","ASK PKR":"277.010000","TT RATE":"277.250000","HIGH":"276.180000","LOW":"275.960000","OPEN":"275.960000","COMMISSION":0}]""";
 

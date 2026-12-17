@@ -31,7 +31,8 @@ public interface IAuthRepository
 
     Task UpdatePasswordHashAsync(Guid loginGuid, string passwordHashV2, bool rotateSecurityStamp, CancellationToken cancellationToken = default);
     Task SavePendingTotpSecretAsync(Guid loginGuid, string totpSecretEnc, CancellationToken cancellationToken = default);
-    Task EnableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default);
+    Task<string?> GetPendingAsync(Guid id,CancellationToken ct) => throw new NotSupportedException();
+    Task<bool> ConfirmPendingAsync(Guid id,string secret,CancellationToken ct) => throw new NotSupportedException();
 
     Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default);
     Task<long> IncrementRevocationEpochAsync(CancellationToken cancellationToken = default);

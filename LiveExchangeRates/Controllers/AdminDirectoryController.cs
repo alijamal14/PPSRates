@@ -29,7 +29,7 @@ public sealed class AdminDirectoryController : ControllerBase
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
 
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.DisplayEditor, RoleNames.Auditor))
+        if (!principal.Has("devices.read") && !principal.Has("display.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.DisplayEditor, RoleNames.Auditor))
         {
             return Forbid();
         }
@@ -37,7 +37,10 @@ public sealed class AdminDirectoryController : ControllerBase
         var all = await _authRepo.GetLocationsAsync(cancellationToken);
         var filtered = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor) || principal.HasGlobalScope
             ? all
-            : all.Where(l => principal.AllowedLocationIds.Contains(l.Id) || (l.PrimaryZoneId.HasValue && principal.AllowedZoneIds.Contains(l.PrimaryZoneId.Value)) || l.Zones.Any(z => principal.AllowedZoneIds.Contains(z.ZoneId))).ToArray();
+            : all.Where(l => principal.AllowedLocationIds.Contains(l.Id)
+                || principal.Allows("devices.read",location:l.Id) || principal.Allows("display.read",location:l.Id)
+                || l.Zones.Any(z => principal.Allows("devices.read",z.ZoneId)
+                    || principal.Scopes.Any(sc=>sc.ScopeType=="ZONE" && sc.ZoneId==z.ZoneId))).ToArray();
 
         return Ok(new { ok = true, locations = filtered });
     }
@@ -105,6 +108,13 @@ public sealed class AdminDirectoryController : ControllerBase
         return Ok(new { ok = true, users, availableRoles = RoleNames.AllHumanRoles });
     }
 
+    private static bool ValidScopes(IReadOnlyList<UserScopeEntry>? scopes) =>
+        scopes != null && scopes.All(s=>s is
+            {ScopeType:"ALL",ZoneId:null,LocationId:null} or
+            {ScopeType:"ZONE",ZoneId:>0,LocationId:null} or
+            {ScopeType:"LOCATION",LocationId:>0,ZoneId:null}) &&
+        (!scopes.Any(s=>s.ScopeType=="ALL") || scopes.Count==1);
+
     [HttpPost("users")]
     public async Task<IActionResult> CreateUser([FromBody] CreateUserRequest? request, CancellationToken cancellationToken)
     {
@@ -122,6 +132,8 @@ public sealed class AdminDirectoryController : ControllerBase
             return BadRequest(new { ok = false, error = "Password must be at least 10 characters long." });
         }
 
+        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r=>!RoleNames.AllHumanRoles.Contains(r)))
+            return BadRequest(new { error="Choose a built-in role, then attach custom roles in Access Control." });
         var hash = PasswordHasher.Hash(request.Password);
         var (ok, error, user) = await _authRepo.CreateUserAsync(request, hash, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
         if (!ok) return BadRequest(new { ok = false, error });
@@ -141,6 +153,9 @@ public sealed class AdminDirectoryController : ControllerBase
 
         if (request is null) return BadRequest(new { ok = false, error = "Request body required." });
 
+        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r=>!RoleNames.AllHumanRoles.Contains(r))
+            || request.Status is not (0 or 1) || request.Scopes is null)
+            return BadRequest(new {error="Invalid role or status."});
         var (ok, error) = await _authRepo.UpdateUserRolesAndScopesAsync(loginGuid, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
         if (!ok) return NotFound(new { ok = false, error });
         var epoch = await _authRepo.GetRevocationEpochAsync(cancellationToken);
