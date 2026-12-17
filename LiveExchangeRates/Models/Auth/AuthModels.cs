@@ -159,6 +159,17 @@ public sealed record DeviceAuthRecord(
 public sealed record LoginRequest(string Username, string Password, string? TotpCode);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 public sealed record ConfirmTotpRequest(string Code);
+public sealed record DisableTotpRequest(string CurrentPassword, string Code);
+public sealed record UserSessionLimit(int MaxSessions, string Policy);
+public sealed record SessionLimitRequest(int MaxSessions, string Policy);
+
+public sealed record UserSessionSummary(
+    Guid SessionId,
+    DateTime CreatedAtUtc,
+    DateTime LastSeenAtUtc,
+    DateTime ExpiresAtUtc,
+    string? IpAddress,
+    string? UserAgent);
 
 public sealed record StartPairingRequest(string? RequestedName, Guid? DeviceId);
 

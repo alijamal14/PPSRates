@@ -8,10 +8,10 @@ ASP.NET Core (`.NET 11.0`) Web API serving multi-zone FX rates, RBAC authenticat
 |---|---|---|
 | **Live Display** | `GET /api/v1/LiveRates/display`, `/display/zones`, `/display/zones/{zoneId}`, `/display/history`, `/display/zones/{zoneId}/history`, `/display/stream`, `/display/zones/{zoneId}/stream` | RAM-cached 2s SQL snapshot + 120-point intraday ring buffer + SSE hub (max 600 subscribers). Returns `404` for out-of-scope zones, `401` when `IsAuthRequired` is active, `Cache-Control: private, no-store` under auth, and fails closed (`503`) if snapshot age exceeds 15s. |
 | **Zone Pricing** | `GET/PUT /api/v1/LiveRates/zones/{zoneId}/settings` | Accepts flat & nested `RateSettings` JSON, enforces Base > 0, `Commission`/`TTCommission` in `[-20, 20]`, max 6 decimals, `If-Match`/`RowVersion` (`412` on conflict), `admin.UpdateZonePricing`, and immediate snapshot refresh. |
-| **Auth** | `POST /api/v1/auth/login`, `/logout`, `/totp/setup`, `/totp/confirm`, `/password`, `GET /me` | `__Host-pps.sid` HttpOnly/Secure/SameSite=Strict cookie (8h idle, 12h max), `X-CSRF-Token`, PBKDF2-SHA256 (`210k` iterations), RFC 6238 TOTP + AES-GCM, 5-attempt lockout, `SecurityStamp` rotation. |
+| **Auth** | `POST /api/v1/auth/login`, `/logout`, `/totp/setup`, `/totp/confirm`, `/totp/disable`, `/password`, `GET /me`, `GET /sessions`, `DELETE /sessions/{id}`, `POST /sessions/revoke-others` | `__Host-pps.sid` HttpOnly/Secure/SameSite=Strict cookie (8h idle, 12h max), `X-CSRF-Token`, PBKDF2-SHA256 (`210k` iterations), RFC 6238 TOTP (`PCE Live Rates` issuer) + AES-GCM, 5-attempt lockout, per-user concurrent session limits (`evict_oldest`/`block_new`), Cloudflare geo/device session tracking, `SecurityStamp` rotation. |
 | **TV Devices** | `POST /api/v1/devices/pair/start`, `/pair/poll`, `/pair/{id}/approve`, `/{id}/revoke`, `GET /pair/pending`, `GET /` | 6-char pairing codes bound to `dbo.LocationZones`, 256-bit `__Host-pps.dev` cookie (SHA-256 hashed in SQL), offline alert (>10m), `auth.RevocationEpoch` SSE termination within 5s. |
 | **Display Settings** | `GET /api/v1/display-settings`, `GET /all`, `PUT /` | SQL-backed layout & announcement settings (`LOCATION` → `ZONE` → `GLOBAL` inheritance in `display.Settings`), `If-Match`/`RowVersion` `412`, instant SSE `event: config` broadcast (retires `live-config.mk313.com`). |
-| **Admin Directory & Audit** | `GET/PUT /api/v1/admin/locations`, `/locations/{id}/zones`, `GET/POST /users`, `PUT /users/{id}/roles`, `POST /users/{id}/revoke`, `GET /audit` | Multi-display `LocationZones` management (`CUSTOMER-DISPLAY`, `LOCATION-DISPLAY`, `INDIVIDUAL-DISPLAY`), user roles/scopes, session revocation, append-only `audit.ChangeLog`. |
+| **Admin Directory & Audit** | `GET/PUT /api/v1/admin/locations`, `/locations/{id}/zones`, `GET/POST /users`, `PUT/DELETE /users/{id}`, `PUT /users/{id}/roles`, `PUT /users/{id}/session-limit`, `POST /users/{id}/revoke`, `/users/{id}/totp/reset`, `GET /security-overview`, `GET /audit` | Multi-display `LocationZones` management, user CRUD, concurrent session/device limits, 2FA/session revocation, Senior Management live security & logged-in devices overview (`SuperAdmin`, `TreasuryAdmin`, `Auditor`), append-only `audit.ChangeLog`. Requires `LiveExchangeRates/web.config` (`WebDAVModule` / `WebDAV` removed) so `PUT` and `DELETE` reach ASP.NET Core. |
 | **Health** | `GET /health` | Snapshot freshness & per-zone health probe (`200` healthy, `503` degraded/initializing). |
 
 ## RBAC Roles (`auth.Roles`)
@@ -41,7 +41,7 @@ Run idempotently in order against `DBRatesLiveApi`:
 ```powershell
 dotnet test LiveExchangeRates.Tests\LiveExchangeRates.Tests.csproj
 .\scripts\deploy-iis.ps1     # Test -> self-contained win-x64 publish -> IIS swap (preserves appsettings.Production.json) -> verify
-.\scripts\verify-prod.ps1    # Read-only health, /rates portal, auth/me, display-settings & zone checks
+.\scripts\verify-prod.ps1    # Read-only health, /rates portal, auth/me, sessions/security-overview, display-settings & zone checks
 ```
 
 ### Rollout Cutover

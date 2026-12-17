@@ -33,6 +33,14 @@ public interface IAuthRepository
     Task SavePendingTotpSecretAsync(Guid loginGuid, string totpSecretEnc, CancellationToken cancellationToken = default);
     Task<string?> GetPendingAsync(Guid id,CancellationToken ct) => throw new NotSupportedException();
     Task<bool> ConfirmPendingAsync(Guid id,string secret,CancellationToken ct) => throw new NotSupportedException();
+    Task<IReadOnlyList<UserSessionSummary>> GetActiveUserSessionsAsync(Guid loginGuid, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<UserSessionSummary>>([]);
+    Task<(bool Revoked, long Epoch)> RevokeUserSessionByIdAsync(Guid loginGuid, Guid sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<(int RevokedCount, long Epoch)> RevokeOtherUserSessionsAsync(Guid loginGuid, Guid keepSessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<long> DisableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<Dictionary<Guid, UserSessionLimit>> GetAllUserSessionLimitsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new Dictionary<Guid, UserSessionLimit>());
+    Task<UserSessionLimit> GetUserSessionLimitAsync(Guid loginGuid, CancellationToken cancellationToken = default) => Task.FromResult(new UserSessionLimit(0, "evict_oldest"));
+    Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<(IReadOnlyList<Guid> EvictedSessionIds, long Epoch)> EvictOldestUserSessionsAsync(Guid loginGuid, int keepCount, CancellationToken cancellationToken = default) => Task.FromResult<(IReadOnlyList<Guid>, long)>(([], 1));
 
     Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default);
     Task<long> IncrementRevocationEpochAsync(CancellationToken cancellationToken = default);

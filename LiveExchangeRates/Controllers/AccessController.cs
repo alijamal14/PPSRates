@@ -75,7 +75,7 @@ ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY",
 (SELECT STRING_AGG(P.PermissionKey,',') FROM auth.RolePermissions P WHERE P.RoleId=R.RoleId)
 FROM auth.Roles R JOIN auth.CustomRoles C ON C.RoleId=R.RoleId ORDER BY R.RoleName;
 SELECT LoginGUID,RoleId,ScopeType,ScopeId FROM auth.RoleScopes;
-SELECT S.LoginGUID,S.LastSeenAtUtc,S.IpAddress FROM auth.Sessions S JOIN dbo.LoginUsers U ON S.LoginGUID=U.LoginGUID
+SELECT S.LoginGUID,S.LastSeenAtUtc,S.IpAddress,S.SessionId,S.CreatedAtUtc,S.UserAgent FROM auth.Sessions S JOIN dbo.LoginUsers U ON S.LoginGUID=U.LoginGUID
 WHERE S.SecurityStamp=U.SecurityStamp AND S.RevokedAtUtc IS NULL AND S.ExpiresAtUtc>SYSUTCDATETIME()
 AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
 ");
@@ -89,9 +89,110 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
             assignments.Add(new(reader.GetGuid(0),reader.GetInt32(1),reader.GetString(2),reader.GetInt32(3),false));
         await reader.NextResultAsync(ct);
         var sessions=new List<object>();
-        while(await reader.ReadAsync(ct))
-            sessions.Add(new {userId=reader.GetGuid(0),lastSeen=DateTime.SpecifyKind(reader.GetDateTime(1),DateTimeKind.Utc),ip=reader[2].ToString()});
-        return Ok(new {keys=Keys,roles,assignments,sessions});
+        while(await reader.ReadAsync(ct)){
+            var rawUa=reader.IsDBNull(5)?null:reader.GetString(5);
+            string? loc=null;string? ua=rawUa;
+            if(!string.IsNullOrEmpty(rawUa)){
+                var idx=rawUa.IndexOf(" || ",StringComparison.Ordinal);
+                if(idx>=0){loc=rawUa[..idx].Trim();ua=rawUa[(idx+4)..].Trim();}
+            }
+            sessions.Add(new {userId=reader.GetGuid(0),lastSeen=DateTime.SpecifyKind(reader.GetDateTime(1),DateTimeKind.Utc),ip=reader[2].ToString(),sessionId=reader.GetGuid(3),createdAtUtc=DateTime.SpecifyKind(reader.GetDateTime(4),DateTimeKind.Utc),location=loc,userAgent=ua});
+        }
+        var sessionLimits = (await auth.GetAllUserSessionLimitsAsync(ct)).ToDictionary(kv => kv.Key.ToString(), kv => new { maxSessions = kv.Value.MaxSessions, policy = kv.Value.Policy });
+        return Ok(new {keys=Keys,roles,assignments,sessions,sessionLimits});
+    }
+
+    [HttpPut("users/{id:guid}/session-limit")]
+    public async Task<IActionResult> SetSessionLimit(Guid id, SessionLimitRequest input, CancellationToken ct)
+    {
+        var actor = Admin(); if (actor == null) return StatusCode(403);
+        if (input.MaxSessions < 0 || input.MaxSessions > 20)
+            return BadRequest(new { error = "Max sessions must be between 0 (unlimited) and 20." });
+        var policy = string.Equals(input.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
+        await auth.SetUserSessionLimitAsync(id, input.MaxSessions, policy, actor.LoginGuid!.Value, ct);
+        await auth.WriteAuditAsync(actor.LoginGuid, actor.Username, "SESSION_LIMIT_UPDATED", "USER", id.ToString(), null, JsonSerializer.Serialize(new { maxSessions = input.MaxSessions, policy }), AuthCookieHelper.GetClientIp(HttpContext), null, ct);
+        return Ok(new { ok = true, maxSessions = input.MaxSessions, policy });
+    }
+
+    [HttpGet("security-overview")]
+    public async Task<IActionResult> SecurityOverview(CancellationToken ct)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var actor = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (actor is null || actor.IsDevice || !actor.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor))
+            return StatusCode(403);
+
+        var limits = await auth.GetAllUserSessionLimitsAsync(ct);
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        await using var cmd = Query(c, null, @"
+SELECT S.SessionId, S.LoginGUID, U.LoginUser, U.LoginName, ISNULL(U.TotpEnabled, 0) AS TotpEnabled,
+       S.IpAddress, S.UserAgent, S.CreatedAtUtc, S.LastSeenAtUtc,
+       (SELECT STRING_AGG(R.RoleName, ',') FROM auth.UserRoles UR JOIN auth.Roles R ON R.RoleId = UR.RoleId WHERE UR.LoginGUID = U.LoginGUID) AS Roles
+FROM auth.Sessions S
+JOIN dbo.LoginUsers U ON U.LoginGUID = S.LoginGUID
+WHERE S.SecurityStamp = U.SecurityStamp
+  AND S.RevokedAtUtc IS NULL
+  AND S.ExpiresAtUtc > SYSUTCDATETIME()
+  AND S.AbsoluteExpiresAtUtc > SYSUTCDATETIME()
+  AND ISNULL(U.Status, 1) = 1
+ORDER BY S.LastSeenAtUtc DESC;
+
+SELECT COUNT(*) FROM dbo.LoginUsers WHERE ISNULL(Status, 1) = 1;
+SELECT COUNT(*) FROM dbo.LoginUsers WHERE ISNULL(Status, 1) = 1 AND ISNULL(TotpEnabled, 0) = 1;
+SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'LOGIN_FAILED' AND OccurredAtUtc >= DATEADD(hour, -24, SYSUTCDATETIME());
+SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND OccurredAtUtc >= DATEADD(hour, -24, SYSUTCDATETIME());
+");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var activeSessions = new List<object>();
+        var distinctUsers = new HashSet<Guid>();
+        while (await reader.ReadAsync(ct))
+        {
+            var userId = reader.GetGuid(1);
+            distinctUsers.Add(userId);
+            var rawUa = reader.IsDBNull(6) ? null : reader.GetString(6);
+            string? loc = null; string? ua = rawUa;
+            if (!string.IsNullOrEmpty(rawUa))
+            {
+                var idx = rawUa.IndexOf(" || ", StringComparison.Ordinal);
+                if (idx >= 0) { loc = rawUa[..idx].Trim(); ua = rawUa[(idx + 4)..].Trim(); }
+            }
+            var rolesArr = reader.IsDBNull(9) ? Array.Empty<string>() : reader.GetString(9).Split(',', StringSplitOptions.RemoveEmptyEntries);
+            limits.TryGetValue(userId, out var lim);
+            activeSessions.Add(new
+            {
+                sessionId = reader.GetGuid(0),
+                userId,
+                username = reader[2].ToString(),
+                displayName = reader[3].ToString(),
+                totpEnabled = Convert.ToInt32(reader[4]) == 1,
+                ipAddress = reader.IsDBNull(5) ? null : reader.GetString(5),
+                location = loc,
+                userAgent = ua,
+                createdAtUtc = DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
+                lastSeenAtUtc = DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
+                roles = rolesArr,
+                maxSessions = lim?.MaxSessions ?? 0,
+                sessionPolicy = lim?.Policy ?? "evict_oldest"
+            });
+        }
+        await reader.NextResultAsync(ct); int totalActiveUsers = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+        await reader.NextResultAsync(ct); int usersWith2FA = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+        await reader.NextResultAsync(ct); int failedLogins24h = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+        await reader.NextResultAsync(ct); int limitEvents24h = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+
+        return Ok(new
+        {
+            summary = new
+            {
+                totalActiveSessions = activeSessions.Count,
+                uniqueActiveUsers = distinctUsers.Count,
+                usersWith2FA,
+                totalActiveUsers,
+                failedLogins24h,
+                limitEvents24h
+            },
+            activeSessions
+        });
     }
 
     async Task<IActionResult> Mutate(PpsPrincipal actor,string action,Guid? user,int role,string sql,object detail,CancellationToken ct,params (string,object)[] args)
@@ -191,5 +292,27 @@ IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;",profile,ct,("Login",profile.User
         if(string.IsNullOrWhiteSpace(input.NewPassword)||input.NewPassword.Length<10)return BadRequest();
         return await Mutate(actor,"PASSWORD_RESET",id,0,@"UPDATE dbo.LoginUsers SET PasswordHashV2=@Hash,PendingTotp=NULL,PendingUntil=NULL,FailedLoginCount=0,LockoutEndUtc=NULL WHERE LoginGUID=@User;
 IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;",new {id},ct,("Hash",PasswordHasher.Hash(input.NewPassword)));
+    }
+
+    [HttpPost("users/{id:guid}/totp/reset")]
+    public async Task<IActionResult> ResetUserTotp(Guid id,CancellationToken ct)
+    {
+        var actor=Admin();if(actor==null)return StatusCode(403);
+        return await Mutate(actor,"TOTP_RESET",id,0,@"UPDATE dbo.LoginUsers SET TotpEnabled=0,TotpSecretEnc=NULL,PendingTotp=NULL,PendingUntil=NULL WHERE LoginGUID=@User;
+IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;
+DELETE auth.Sessions WHERE LoginGUID=@User;",new {id},ct);
+    }
+
+    [HttpDelete("users/{id:guid}")]
+    public async Task<IActionResult> DeleteUser(Guid id,CancellationToken ct)
+    {
+        var actor=Admin();if(actor==null)return StatusCode(403);
+        if(actor.LoginGuid==id)return StatusCode(403,new {error="You cannot delete your own account."});
+        return await Mutate(actor,"USER_DELETED",id,0,@"DELETE auth.Sessions WHERE LoginGUID=@User;
+DELETE auth.RoleScopes WHERE LoginGUID=@User;
+DELETE auth.UserRoles WHERE LoginGUID=@User;
+DELETE auth.UserScopes WHERE LoginGUID=@User;
+DELETE dbo.LoginUsers WHERE LoginGUID=@User;
+IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;",new {id},ct);
     }
 }
