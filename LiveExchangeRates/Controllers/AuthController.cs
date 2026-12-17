@@ -143,6 +143,7 @@ public sealed class AuthController : ControllerBase
                 username = user.Username,
                 displayName = user.DisplayName,
                 roles = user.Roles.OrderBy(r => r).ToArray(),
+                grants = user.Grants,
                 scopes = user.Scopes,
                 hasGlobalScope = user.HasGlobalScope,
                 allowedZoneIds = user.AllowedZoneIds.OrderBy(z => z).ToArray(),
@@ -157,6 +158,19 @@ public sealed class AuthController : ControllerBase
         Response.Headers.CacheControl = "private, no-store";
         var token = AuthCookieHelper.ReadSessionToken(HttpContext);
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+
+        if (principal is { IsDevice: true, DeviceId: Guid deviceId })
+        {
+            // Only a deliberate same-origin TV action may end the device pairing.
+            if (Request.Headers["X-CSRF-Token"].ToString() != "sign-out-tv")
+                return StatusCode(403);
+            var (_, newEpoch) = await _authRepo.RevokeDeviceAsync(deviceId, null, "TV sign-out",
+                AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+            _epochTracker.NotifyLocalBump(newEpoch);
+            var clear = AuthCookieHelper.BuildClearCookieOptions(HttpContext, _environment);
+            Response.Cookies.Delete(AuthCookieHelper.DeviceCookieProd, clear);
+            Response.Cookies.Delete(AuthCookieHelper.DeviceCookieDev, clear);
+        }
 
         if (!string.IsNullOrWhiteSpace(token))
         {
@@ -213,6 +227,7 @@ public sealed class AuthController : ControllerBase
                 deviceZoneId = principal.DeviceZoneId,
                 deviceDisplayType = principal.DeviceDisplayType,
                 roles = principal.Roles.OrderBy(r => r).ToArray(),
+                grants = principal.Grants,
                 scopes = principal.Scopes,
                 hasGlobalScope = principal.HasGlobalScope,
                 allowedZoneIds = principal.AllowedZoneIds.OrderBy(z => z).ToArray(),
@@ -255,13 +270,15 @@ public sealed class AuthController : ControllerBase
             return Unauthorized(new { ok = false, error = "User not found." });
         }
 
-        var secret = _totpService.UnprotectSecret(user.TotpSecretEnc);
+        var pending = await _authRepo.GetPendingAsync(user.LoginGuid,cancellationToken);
+        if(pending is null)return BadRequest(new {error="Start authenticator setup again."});
+        var secret = _totpService.UnprotectSecret(pending);
         if (secret is null || !TotpService.VerifyCode(secret, request?.Code, _timeProvider.GetUtcNow()))
         {
             return BadRequest(new { ok = false, error = "Invalid 6-digit authenticator code." });
         }
 
-        await _authRepo.EnableTotpAsync(user.LoginGuid, cancellationToken);
+        if (!await _authRepo.ConfirmPendingAsync(user.LoginGuid,pending,cancellationToken)) return Conflict();
         await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "TOTP_ENABLED", "USER", user.LoginGuid.ToString(), null, null, AuthCookieHelper.GetClientIp(HttpContext), null, cancellationToken);
 
         return Ok(new { ok = true, totpEnabled = true });

@@ -23,8 +23,17 @@ public static class RoleNames
 
 public sealed record UserScopeEntry(string ScopeType, int? ZoneId, int? LocationId);
 
+public record Grant(string Permission, string Scope, int Id);
+
 public sealed class PpsPrincipal
 {
+    public List<Grant> Grants { get; init; } = [];
+    public bool Allows(string key, int zone = 0, int location = 0) =>
+        !IsDevice && Grants.Any(g => g.Permission == key &&
+            (g.Scope == "ALL" || g.Scope == "ZONE" && zone > 0 && g.Id == zone ||
+             g.Scope == "LOCATION" && location > 0 && g.Id == location));
+
+    public bool Has(string key) => !IsDevice && Grants.Any(g => g.Permission == key);
     public bool IsDevice { get; init; }
     public Guid? LoginGuid { get; init; }
     public string? Username { get; init; }
@@ -66,16 +75,20 @@ public sealed class PpsPrincipal
             return true;
         }
 
-        return AllowedZoneIds.Contains(zoneId);
+        return AllowedZoneIds.Contains(zoneId) || Allows("pricing.read",zoneId) || Allows("display.read",zoneId);
     }
+
+    private bool HasExplicitZone(int id) => Scopes.Any(s => s.ScopeType=="ZONE" && s.ZoneId==id)
+        || (Scopes.Count==0 && AllowedLocationIds.Count==0 && AllowedZoneIds.Contains(id));
 
     public bool CanManageZonePricing(int zoneId)
     {
+        if (Allows("pricing.write",zoneId)) return true;
         if (IsDevice) return false;
         if (IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin)) return true;
         if (IsInRole(RoleNames.ZoneManager))
         {
-            return HasGlobalScope || AllowedZoneIds.Contains(zoneId);
+            return HasGlobalScope || HasExplicitZone(zoneId);
         }
         return false;
     }
@@ -86,13 +99,14 @@ public sealed class PpsPrincipal
         if (IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin)) return true;
         if (IsInRole(RoleNames.ZoneManager))
         {
-            return HasGlobalScope || AllowedLocationIds.Contains(locationId) || AllowedZoneIds.Contains(zoneId);
+            return HasGlobalScope || AllowedLocationIds.Contains(locationId) || Scopes.Any(s => s.ScopeType=="ZONE" && s.ZoneId==zoneId);
         }
         return false;
     }
 
     public bool CanEditDisplaySettings(string scopeType, int scopeId)
     {
+        if (Allows("display.publish",scopeType=="ZONE"?scopeId:0,scopeType=="LOCATION"?scopeId:0)) return true;
         if (IsDevice) return false;
         if (IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor))
         {
@@ -100,7 +114,7 @@ public sealed class PpsPrincipal
         }
         if (IsInRole(RoleNames.ZoneManager))
         {
-            return string.Equals(scopeType, "ZONE", StringComparison.OrdinalIgnoreCase) && AllowedZoneIds.Contains(scopeId)
+            return string.Equals(scopeType, "ZONE", StringComparison.OrdinalIgnoreCase) && HasExplicitZone(scopeId)
                 || string.Equals(scopeType, "LOCATION", StringComparison.OrdinalIgnoreCase) && AllowedLocationIds.Contains(scopeId);
         }
         return false;
@@ -123,7 +137,7 @@ public sealed record UserAuthRecord(
     IReadOnlyList<UserScopeEntry> Scopes,
     bool HasGlobalScope,
     IReadOnlySet<int> AllowedZoneIds,
-    IReadOnlySet<int> AllowedLocationIds);
+    IReadOnlySet<int> AllowedLocationIds, IReadOnlyList<Grant>? Grants=null);
 
 public sealed record SessionValidationResult(
     Guid SessionId,

@@ -101,7 +101,7 @@ WHERE LoginGUID = @LoginGUID;";
             scopes,
             hasGlobal,
             zoneIds,
-            locationIds);
+            locationIds,await LoadGrants(conn,loginGuid,cancellationToken));
     }
 
     private static async Task<(IReadOnlySet<string> Roles, IReadOnlyList<UserScopeEntry> Scopes, bool HasGlobal, IReadOnlySet<int> ZoneIds, IReadOnlySet<int> LocationIds)>
@@ -114,7 +114,7 @@ WHERE LoginGUID = @LoginGUID;";
 SELECT R.RoleName
 FROM auth.UserRoles AS UR
 JOIN auth.Roles AS R ON UR.RoleId = R.RoleId
-WHERE UR.LoginGUID = @LoginGUID;";
+WHERE NOT EXISTS(SELECT 1 FROM auth.CustomRoles C WHERE C.RoleId=R.RoleId) AND UR.LoginGUID = @LoginGUID;";
             AddGuidParam(roleCmd, "@LoginGUID", loginGuid);
             await using var rr = await roleCmd.ExecuteReaderAsync(cancellationToken);
             while (await rr.ReadAsync(cancellationToken))
@@ -296,7 +296,10 @@ WHERE S.TokenHash = @TokenHash
         var (roles, scopes, hasGlobal, zoneIds, locationIds) =
             await LoadRolesAndScopesAsync(conn, loginGuid, locationsId, cancellationToken);
 
+        var grants = await LoadGrants(conn,loginGuid,cancellationToken);
+
         var principal = new PpsPrincipal
+
         {
             IsDevice = false,
             LoginGuid = loginGuid,
@@ -305,6 +308,7 @@ WHERE S.TokenHash = @TokenHash
             SessionId = sessionId,
             CsrfToken = csrfToken,
             TotpEnabled = totpEnabled,
+            Grants = grants,
             Roles = roles,
             Scopes = scopes,
             HasGlobalScope = hasGlobal,
@@ -313,6 +317,23 @@ WHERE S.TokenHash = @TokenHash
         };
 
         return new SessionValidationResult(sessionId, principal, nextSliding, absExpiresAtUtc);
+    }
+
+    static async Task<List<Grant>> LoadGrants(DbConnection conn,Guid loginGuid,CancellationToken cancellationToken)
+    {
+        var grants=new List<Grant>();
+        await using (var grantCmd = conn.CreateCommand())
+        {
+            grantCmd.CommandText = @"SELECT DISTINCT P.PermissionKey,S.ScopeType,S.ScopeId
+FROM auth.RoleScopes S JOIN auth.CustomRoles R ON R.RoleId=S.RoleId AND R.Enabled=1
+JOIN auth.RolePermissions P ON P.RoleId=S.RoleId WHERE S.LoginGUID=@Guid";
+            AddGuidParam(grantCmd,"@Guid",loginGuid);
+            await using var reader = await grantCmd.ExecuteReaderAsync(cancellationToken);
+            while(await reader.ReadAsync(cancellationToken))
+                grants.Add(new(reader.GetString(0),reader.GetString(1),reader.GetInt32(2)));
+        }
+
+        return grants;
     }
 
     public async Task<bool> IsPrincipalActiveAsync(PpsPrincipal principal, CancellationToken cancellationToken = default)
@@ -388,19 +409,30 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
     {
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE dbo.LoginUsers SET TotpSecretEnc = @Secret WHERE LoginGUID = @LoginGUID;";
+        cmd.CommandText = "UPDATE dbo.LoginUsers SET PendingTotp = @Secret,PendingUntil=DATEADD(minute,10,SYSUTCDATETIME()) WHERE LoginGUID = @LoginGUID;";
         AddParam(cmd, "@Secret", totpSecretEnc);
         AddGuidParam(cmd, "@LoginGUID", loginGuid);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task EnableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default)
+    public async Task<string?> GetPendingAsync(Guid id,CancellationToken ct)
     {
-        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var conn = await _connectionFactory.CreateOpenConnectionAsync(ct);
+        await using var cmd=conn.CreateCommand();
+        cmd.CommandText="SELECT PendingTotp FROM dbo.LoginUsers WHERE LoginGUID=@Id AND PendingUntil>SYSUTCDATETIME()";
+        AddGuidParam(cmd,"@Id",id);
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    public async Task<bool> ConfirmPendingAsync(Guid id,string secret,CancellationToken ct)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE dbo.LoginUsers SET TotpEnabled = 1 WHERE LoginGUID = @LoginGUID;";
-        AddGuidParam(cmd, "@LoginGUID", loginGuid);
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
+        cmd.CommandText=@"UPDATE dbo.LoginUsers SET TotpSecretEnc=PendingTotp,TotpEnabled=1,PendingTotp=NULL,PendingUntil=NULL
+WHERE LoginGUID=@Id AND PendingUntil>SYSUTCDATETIME() AND PendingTotp COLLATE Latin1_General_BIN2=@Secret";
+        AddGuidParam(cmd,"@Id",id);
+        AddParam(cmd,"@Secret",secret);
+        return await cmd.ExecuteNonQueryAsync(ct)==1;
     }
 
     public async Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default)
@@ -628,23 +660,31 @@ WHERE L.Id = @LocationId;";
                 zoneName = cr.IsDBNull(1) ? $"Zone {request.ZoneId}" : cr.GetString(1).Trim();
             }
 
-            // Auto-upsert LocationZones entry if missing for this location & display type
-            await using (var lzCmd = conn.CreateCommand())
+            // Pairing cannot modify a branch's pricing assignment.
+            await using (var binding = conn.CreateCommand())
             {
-                lzCmd.Transaction = tx;
-                lzCmd.CommandText = @"
-IF NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId)
-BEGIN
-    DELETE FROM dbo.LocationZones WHERE LocationId = @LocationId AND DisplayType = @DisplayType;
-    INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @DisplayType);
-END";
-                AddIntParam(lzCmd, "@LocationId", request.LocationId);
-                AddIntParam(lzCmd, "@ZoneId", request.ZoneId);
-                AddParam(lzCmd, "@DisplayType", request.DisplayType.Trim());
-                await lzCmd.ExecuteNonQueryAsync(cancellationToken);
+                binding.Transaction = tx;
+                binding.CommandText = @"SELECT COUNT(*) FROM dbo.LocationZones WITH (HOLDLOCK)
+WHERE LocationId=@Loc AND ZoneId=@Zone AND DisplayType=@Type";
+                AddIntParam(binding,"@Loc",request.LocationId);
+                AddIntParam(binding,"@Zone",request.ZoneId);
+                AddParam(binding,"@Type",request.DisplayType.Trim());
+                if ((int)(await binding.ExecuteScalarAsync(cancellationToken))! == 0)
+                    return (false,"Assign this screen type and zone to the branch first.",null);
             }
 
             var targetDeviceId = request.ExistingDeviceId ?? pairingDeviceId ?? Guid.NewGuid();
+            await using (var prior = conn.CreateCommand())
+            {
+                prior.Transaction = tx;
+                prior.CommandText = @"SELECT COUNT(*) FROM auth.Devices WITH (UPDLOCK,HOLDLOCK)
+WHERE DeviceId=@Id AND (LocationId<>@Loc OR ZoneId<>@Zone)";
+                AddGuidParam(prior,"@Id",targetDeviceId);
+                AddIntParam(prior,"@Loc",request.LocationId);
+                AddIntParam(prior,"@Zone",request.ZoneId);
+                if ((int)(await prior.ExecuteScalarAsync(cancellationToken))! != 0)
+                    return (false,"Use a new pairing for a different branch or zone.",null);
+            }
             var deviceName = string.IsNullOrWhiteSpace(request.DeviceName)
                 ? (existingReqName ?? $"{locationName} TV")
                 : request.DeviceName.Trim();
@@ -1398,6 +1438,17 @@ VALUES (@Guid, @U, @Name, @LocId, N'', @Hash, 1, SYSUTCDATETIME(), NEWID());";
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         try
         {
+            await using (var guard = conn.CreateCommand())
+            {
+                guard.Transaction = tx;
+                guard.CommandText = @"SELECT COUNT(*) FROM dbo.LoginUsers U WITH (UPDLOCK,HOLDLOCK)
+JOIN auth.UserRoles UR WITH (UPDLOCK,HOLDLOCK) ON U.LoginGUID=UR.LoginGUID
+JOIN auth.Roles R ON UR.RoleId=R.RoleId WHERE R.RoleName='SuperAdmin' AND U.Status=1 AND U.LoginGUID<>@Guid";
+                AddGuidParam(guard,"@Guid",loginGuid);
+                if ((int)(await guard.ExecuteScalarAsync(cancellationToken))! == 0 &&
+                    (request.Status!=1 || !request.Roles.Contains(RoleNames.SuperAdmin)))
+                    return (false,"Cannot remove the last active SuperAdmin.");
+            }
             await using (var upd = conn.CreateCommand())
             {
                 upd.Transaction = tx;
@@ -1405,6 +1456,7 @@ VALUES (@Guid, @U, @Name, @LocId, N'', @Hash, 1, SYSUTCDATETIME(), NEWID());";
 UPDATE dbo.LoginUsers
 SET LocationsId = @LocId, Status = @Status, SecurityStamp = NEWID()
 WHERE LoginGUID = @Guid;
+IF @@ROWCOUNT<>1 THROW 51000, 'Unknown user', 1;
 UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;";
                 AddGuidParam(upd, "@Guid", loginGuid);
                 AddNullableIntParam(upd, "@LocId", request.LocationsId);
@@ -1441,7 +1493,7 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
         await using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
-            del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid; DELETE FROM auth.UserScopes WHERE LoginGUID = @Guid;";
+            del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid AND RoleId NOT IN (SELECT RoleId FROM auth.CustomRoles); DELETE FROM auth.UserScopes WHERE LoginGUID = @Guid;";
             AddGuidParam(del, "@Guid", loginGuid);
             await del.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -1456,7 +1508,7 @@ SELECT @Guid, RoleId, @AssignedBy FROM auth.Roles WHERE RoleName = @RoleName;";
             AddGuidParam(insRole, "@Guid", loginGuid);
             AddParam(insRole, "@RoleName", roleName.Trim());
             AddNullableGuidParam(insRole, "@AssignedBy", actorGuid);
-            await insRole.ExecuteNonQueryAsync(cancellationToken);
+            if(await insRole.ExecuteNonQueryAsync(cancellationToken)!=1) throw new InvalidOperationException("Missing built-in role.");
         }
 
         foreach (var scope in scopes)

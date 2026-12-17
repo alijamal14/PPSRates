@@ -44,6 +44,7 @@ public sealed class LiveDisplayOptions
     public int ZonesRefreshIntervalSeconds { get; set; } = 300;
 
     /// <summary>Shared secret required in X-Zone-Settings-Key for zone settings GET/PUT endpoints (empty disables endpoints).</summary>
+    public bool DisableLegacyPricingKey { get; set; }
     public string ZoneSettingsAdminKey { get; set; } = string.Empty;
 
     /// <summary>Enforces authenticated session or paired device cookie on /display endpoints.</summary>

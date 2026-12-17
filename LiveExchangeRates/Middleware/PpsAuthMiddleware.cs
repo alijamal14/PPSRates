@@ -95,7 +95,8 @@ public sealed class PpsAuthMiddleware
 
     private static bool IsCsrfExemptPath(PathString path) =>
         path.StartsWithSegments("/api/v1/auth/login", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWithSegments("/api/v1/devices/pair", StringComparison.OrdinalIgnoreCase);
+        path.Equals("/api/v1/devices/pair/start", StringComparison.OrdinalIgnoreCase) ||
+        path.Equals("/api/v1/devices/pair/poll", StringComparison.OrdinalIgnoreCase);
 
     private static bool FixedTimeEquals(string expected, string actual)
     {

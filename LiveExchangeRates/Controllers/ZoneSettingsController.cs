@@ -191,7 +191,7 @@ public sealed class ZoneSettingsController : ControllerBase
     private bool TryAuthorizeZoneSettings(int zoneId, bool isWrite, out IActionResult? denied)
     {
         denied = null;
-        if (HasValidLegacyAdminKey())
+        if (!_displayOptions.DisableLegacyPricingKey && HasValidLegacyAdminKey())
         {
             return true;
         }
@@ -212,7 +212,7 @@ public sealed class ZoneSettingsController : ControllerBase
             return false;
         }
 
-        if (principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor) ||
+        if (principal.Allows("pricing.read",zoneId) || principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor) ||
             (principal.IsInRole(RoleNames.ZoneManager) && principal.CanManageZonePricing(zoneId)))
         {
             return true;

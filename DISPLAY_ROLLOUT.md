@@ -52,3 +52,17 @@ To reproduce, serve the built assets locally, open /rates/preview and send a sam
     },location.origin)
 
 Repeat with displayProfile set to compact24. Record the frame interval distribution and the layout-shift performance entries after warmup. Confirm the simulator watermark and live changes before measuring. Repeat on branch hardware with an authorized staging account, the real feed cadence and a GPU trace before sign-off.
+
+
+## Rates Admin access control rollout
+
+Apply `sql/migrations/009_access.sql` after 008 before deploying the matching API. Test first against a staging copy. The frontend and backend live in separate repositories. Ship the matching builds together. Back up the database and record the existing active SuperAdmin by LoginGUID. Never rerun the bootstrap migration to recover access.
+
+1. Confirm the existing SuperAdmin can sign in with the same authenticator. Test a second session. Verify that attempts to disable or demote the only active administrator fail.
+2. Open `/rates/admin#access`. Built-in roles retain their existing meaning. A custom role adds independent permissions. Start restricted users with BranchStaff and no other scope, then assign custom roles to explicit targets. Removing a custom assignment does not remove any built-in access.
+3. Assign global pricing read and zone-only pricing write to a test account. Verify the second zone is read-only. Pair a test TV against a configured branch, zone and type. Check that the association stays unchanged. Verify a second branch using the same zone cannot be managed with a branch-only assignment.
+4. Check display draft-only, announcement-only, publish and restore separately. Test removing inherited fields, concurrent saves and restoring a stale version. Verify a password reset preserves the recipient's authenticator, invalidates old sessions and does not change the operator's session. Check the activity log.
+5. After pricing acceptance, set `LiveDisplay__DisableLegacyPricingKey=true` on the API and build the web application with `PUBLIC_RATES_PRICING_CUTOVER=true`. Confirm the old pricing API rejects writes. Preserve the encryption key configuration used by TOTP. Do not rotate or remove it as part of this change.
+6. Keep `PUBLIC_RATES_CUTOVER` independent. Follow the paired TV pilot above. Check all four appearance modes on the staff portal, verify the TV retains its own colors and test signing out with an unsaved draft.
+
+Rollback must preserve the protected API boundary. Retain the additive schema and audit data, and block legacy pricing writes at the edge if reverting the API to a version that lacks the new switch. Recheck assigned access and invalidate affected sessions before resuming operations.

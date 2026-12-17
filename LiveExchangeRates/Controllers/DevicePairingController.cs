@@ -101,7 +101,7 @@ public sealed class DevicePairingController : ControllerBase
         {
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        if (!principal.Has("devices.pair") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
         {
             return Forbid();
         }
@@ -128,7 +128,7 @@ public sealed class DevicePairingController : ControllerBase
             return BadRequest(new { ok = false, error = "LocationId, ZoneId, and DisplayType are required." });
         }
 
-        if (!principal.CanManageDeviceLocation(request.LocationId, request.ZoneId))
+        if (!principal.Allows("devices.pair",request.ZoneId,request.LocationId) && !principal.CanManageDeviceLocation(request.LocationId, request.ZoneId))
         {
             return NotFound(new { ok = false, error = "Location or zone not found in your scope." });
         }
@@ -176,7 +176,7 @@ public sealed class DevicePairingController : ControllerBase
         {
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.Auditor))
+        if (!principal.Has("devices.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.Auditor))
         {
             return Forbid();
         }
@@ -184,7 +184,7 @@ public sealed class DevicePairingController : ControllerBase
         var all = await _authRepo.GetDevicesAsync(_options.DeviceStaleAlertMinutes, cancellationToken);
         var filtered = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor) || principal.HasGlobalScope
             ? all
-            : all.Where(d => principal.CanManageDeviceLocation(d.LocationId, d.ZoneId)).ToArray();
+            : all.Where(d => principal.Allows("devices.read",d.ZoneId,d.LocationId) || principal.CanManageDeviceLocation(d.LocationId, d.ZoneId)).ToArray();
 
         return Ok(new { ok = true, staleAlertMinutes = _options.DeviceStaleAlertMinutes, devices = filtered });
     }
@@ -198,16 +198,16 @@ public sealed class DevicePairingController : ControllerBase
         {
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        if (!principal.Has("devices.revoke") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
         {
             return Forbid();
         }
 
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin) && !principal.HasGlobalScope)
+        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin))
         {
             var devices = await _authRepo.GetDevicesAsync(_options.DeviceStaleAlertMinutes, cancellationToken);
             var target = devices.FirstOrDefault(d => d.DeviceId == deviceId);
-            if (target is null || !principal.CanManageDeviceLocation(target.LocationId, target.ZoneId))
+            if (target is null || !principal.Allows("devices.revoke",target.ZoneId,target.LocationId) && !principal.CanManageDeviceLocation(target.LocationId, target.ZoneId))
             {
                 return NotFound(new { ok = false, error = "Device not found." });
             }

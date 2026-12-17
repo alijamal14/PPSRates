@@ -79,7 +79,7 @@ public sealed class DisplaySettingsController : ControllerBase
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
 
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager, RoleNames.Auditor, RoleNames.TreasuryAdmin))
+        if (!principal.Has("display.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager, RoleNames.Auditor, RoleNames.TreasuryAdmin))
         {
             return StatusCode(403);
         }
@@ -104,7 +104,7 @@ public sealed class DisplaySettingsController : ControllerBase
     }
 
     private static bool CanRead(PpsPrincipal p, string scope, int id) =>
-        !p.IsDevice && (p.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor)
+        !p.IsDevice && (p.Allows("display.read",scope=="ZONE"?id:0,scope=="LOCATION"?id:0) || p.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor)
         || p.HasGlobalScope || scope == "GLOBAL" || (scope == "ZONE" && p.AllowedZoneIds.Contains(id))
         || (scope == "LOCATION" && p.AllowedLocationIds.Contains(id)));
 
@@ -113,12 +113,15 @@ public sealed class DisplaySettingsController : ControllerBase
     {
         Response.Headers.CacheControl = "private, no-store";
         var p = AuthCookieHelper.GetPrincipal(HttpContext);
-        if (p is null || !p.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager,
+        if (p is null || !p.Has("display.read") && !p.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager,
             RoleNames.Auditor, RoleNames.TreasuryAdmin) || !CanRead(p, scopeType, scopeId)) return StatusCode(403);
         var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{scopeType}:{scopeId}");
         return Ok(new { history = rows.Where(r => r.EntityId == $"{scopeType}:{scopeId}")
             .Select(r => new { r.AuditId, r.OccurredAtUtc, r.ActorUsername, r.BeforeJson, r.AfterJson }) });
     }
+
+    static bool Allowed(PpsPrincipal p,string permission,string type,int id) =>
+        p.Allows(permission,type=="ZONE"?id:0,type=="LOCATION"?id:0);
 
     public record RestoreRequest(string ScopeType, int ScopeId, long AuditId);
 
@@ -126,7 +129,11 @@ public sealed class DisplaySettingsController : ControllerBase
     public async Task<IActionResult> Restore(RestoreRequest request, CancellationToken cancellationToken)
     {
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
-        if (principal is null || !principal.CanEditDisplaySettings(request.ScopeType, request.ScopeId))
+        if (principal is null || !principal.CanEditDisplaySettings(request.ScopeType, request.ScopeId)
+            || !(principal.IsInRole(RoleNames.SuperAdmin,RoleNames.DisplayEditor)
+            || principal.IsInRole(RoleNames.ZoneManager) && (request.ScopeType=="LOCATION" && principal.AllowedLocationIds.Contains(request.ScopeId)
+            || request.ScopeType=="ZONE" && principal.Scopes.Any(s=>s.ZoneId==request.ScopeId))
+            || Allowed(principal,"display.restore",request.ScopeType,request.ScopeId)))
             return StatusCode(403);
         var rows = await _authRepo.GetAuditLogAsync(500, "DISPLAY_SETTINGS", cancellationToken, $"{request.ScopeType}:{request.ScopeId}");
         var target = rows.FirstOrDefault(r => r.AuditId == request.AuditId &&
@@ -156,7 +163,8 @@ public sealed class DisplaySettingsController : ControllerBase
         var scopeType = request.ScopeType.Trim().ToUpperInvariant();
         if (scopeType == "GLOBAL" ? request.ScopeId != 0 :
             scopeType is not ("ZONE" or "LOCATION") || request.ScopeId < 1) return BadRequest();
-        if (!principal.CanEditDisplaySettings(scopeType, request.ScopeId))
+        var announcementsOnly=!principal.CanEditDisplaySettings(scopeType, request.ScopeId);
+        if (announcementsOnly && !Allowed(principal,"display.announcements",scopeType,request.ScopeId))
         {
             return StatusCode(403);
         }
@@ -173,6 +181,18 @@ public sealed class DisplaySettingsController : ControllerBase
             return StatusCode(428, new { error = "Supply If-Match to edit or If-None-Match: * to create." });
         var error = DisplayConfiguration.Validate(configJson, scopeType == "GLOBAL");
         if (error is not null) return BadRequest(new { error });
+        if (announcementsOnly)
+        {
+            var existing=(await _authRepo.GetAllDisplaySettingsAsync(cancellationToken))
+                .FirstOrDefault(row=>row.ScopeType==scopeType && row.ScopeId==request.ScopeId);
+            if (existing is null ? expectedRowVersion is not null :
+                expectedRowVersion is null || !existing.RowVersion.SequenceEqual(expectedRowVersion)) return StatusCode(412);
+            var before=System.Text.Json.Nodes.JsonNode.Parse(existing?.ConfigJson??"{}")!.AsObject();
+            var after=System.Text.Json.Nodes.JsonNode.Parse(configJson)!.AsObject();
+            before.Remove("announcements");
+            after.Remove("announcements");
+            if(!System.Text.Json.Nodes.JsonNode.DeepEquals(before,after)) return StatusCode(403);
+        }
         var revision = $"sql-{Guid.NewGuid():N}";
 
         var (statusCode, message, saved) = await _authRepo.UpsertDisplaySettingsAsync(
