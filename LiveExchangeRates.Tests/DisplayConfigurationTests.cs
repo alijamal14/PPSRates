@@ -29,7 +29,16 @@ public class DisplayConfigurationTests
     [InlineData("""{"symbolOrder":["EUR","EUR"]}""")]
     [InlineData("""{"globeOptions":{"showTimes":1}}""")]
     [InlineData("""{"showTicker":"yes"}""")]
+    [InlineData("""{"footerCreditText":""}""")]
+    [InlineData("""{"showFooterCredit":"yes"}""")]
+    [InlineData("""{"footerCreditPhone":"0123456789012345678901234567890123456789X"}""")]
     public void RejectsMalformedPatches(string json) => Assert.NotNull(DisplayConfiguration.Validate(json,false));
+
+    [Theory]
+    [InlineData("""{"showFooterCredit":false}""")]
+    [InlineData("""{"footerCreditText":"Powered by PPS Professionals Pak Soft","footerCreditPhone":"051-229776"}""")]
+    [InlineData("""{"footerCreditPhone":""}""")]
+    public void AcceptsFooterCreditSettings(string json) => Assert.Null(DisplayConfiguration.Validate(json, false));
 
     [Fact]
     public void ExistingSqlSeedCanBeRestored()
