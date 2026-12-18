@@ -20,20 +20,23 @@ if (Test-Path $pubDir) { Remove-Item $pubDir -Recurse -Force }
 dotnet publish $webProj -c Release -r win-x64 --self-contained true -o $pubDir
 if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed.' }
 
-# Patch app binaries plus OpenApi (deps bump can fail startup if only the app DLL is swapped).
+# Patch app binaries plus OpenApi package pair (deps bump can fail startup if only the app DLL is swapped).
 $files = @(
     'LiveExchangeRates.dll',
     'LiveExchangeRates.pdb',
     'LiveExchangeRates.deps.json',
     'LiveExchangeRates.runtimeconfig.json',
     'LiveExchangeRates.exe',
-    'Microsoft.AspNetCore.OpenApi.dll'
+    'Microsoft.AspNetCore.OpenApi.dll',
+    'Microsoft.OpenApi.dll'
 ) |
     ForEach-Object { Join-Path $pubDir $_ } |
     Where-Object { Test-Path $_ }
 
-if (-not ($files | Where-Object { $_ -like '*Microsoft.AspNetCore.OpenApi.dll' })) {
-    throw "Published output is missing Microsoft.AspNetCore.OpenApi.dll (required by LiveExchangeRates)."
+$missing = @('Microsoft.AspNetCore.OpenApi.dll', 'Microsoft.OpenApi.dll') |
+    Where-Object { -not (Test-Path (Join-Path $pubDir $_)) }
+if ($missing.Count -gt 0) {
+    throw "Published output is missing: $($missing -join ', ')"
 }
 
 $zipPath = Join-Path $env:TEMP 'pps_deploy_sc.zip'
