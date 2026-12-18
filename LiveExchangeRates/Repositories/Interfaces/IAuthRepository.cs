@@ -33,6 +33,14 @@ public interface IAuthRepository
     Task SavePendingTotpSecretAsync(Guid loginGuid, string totpSecretEnc, CancellationToken cancellationToken = default);
     Task<string?> GetPendingAsync(Guid id,CancellationToken ct) => throw new NotSupportedException();
     Task<bool> ConfirmPendingAsync(Guid id,string secret,CancellationToken ct) => throw new NotSupportedException();
+    Task<IReadOnlyList<UserSessionSummary>> GetActiveUserSessionsAsync(Guid loginGuid, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<UserSessionSummary>>([]);
+    Task<(bool Revoked, long Epoch)> RevokeUserSessionByIdAsync(Guid loginGuid, Guid sessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<(int RevokedCount, long Epoch)> RevokeOtherUserSessionsAsync(Guid loginGuid, Guid keepSessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<long> DisableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<Dictionary<Guid, UserSessionLimit>> GetAllUserSessionLimitsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new Dictionary<Guid, UserSessionLimit>());
+    Task<UserSessionLimit> GetUserSessionLimitAsync(Guid loginGuid, CancellationToken cancellationToken = default) => Task.FromResult(new UserSessionLimit(0, "evict_oldest"));
+    Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    Task<(IReadOnlyList<Guid> EvictedSessionIds, long Epoch)> EvictOldestUserSessionsAsync(Guid loginGuid, int keepCount, CancellationToken cancellationToken = default) => Task.FromResult<(IReadOnlyList<Guid>, long)>(([], 1));
 
     Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default);
     Task<long> IncrementRevocationEpochAsync(CancellationToken cancellationToken = default);
@@ -115,4 +123,163 @@ public interface IAuthRepository
         CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<AuditLogEntry>> GetAuditLogAsync(int limit = 100, string? entityType = null, CancellationToken cancellationToken = default, string? entityId = null);
+
+    // Restructured RBAC, concurrency, branch links, and least-privilege user deletion
+    Task<UserAccessSnapshot?> GetUserAccessSnapshotAsync(Guid loginGuid, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<UserAccessMutationResult> UpdateUserAccessAsync(
+        Guid loginGuid,
+        UpdateUserAccessRequest request,
+        string expectedAccessEtag,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<UserAccessMutationResult> UpdateUserStatusAsync(
+        Guid loginGuid,
+        int status,
+        string expectedAccessEtag,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<UserAccessMutationResult> UpdateUserProfileAsync(
+        Guid loginGuid,
+        UpdateUserProfileRequest request,
+        string expectedProfileEtag,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<DeleteUserResult> DeleteUserAtomicallyAsync(
+        Guid loginGuid,
+        string confirmUsername,
+        string expectedAccountEtag,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<IReadOnlyList<CustomRoleCatalogItem>> GetCustomRolesCatalogAsync(
+        bool includeDistinctCounts,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<CustomRoleMutationResult> SaveCustomRoleAsync(
+        int roleId,
+        string name,
+        string description,
+        bool enabled,
+        IReadOnlyList<string> permissions,
+        byte[]? expectedRevision,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<CustomRoleMutationResult> DeleteCustomRoleAsync(
+        int roleId,
+        byte[] expectedRevision,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<OperationResult> AssignCustomRoleLegacyAsync(
+        Guid userId,
+        int roleId,
+        string scope,
+        int scopeId,
+        bool remove,
+        string expectedAccessEtag,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<UserAccessMutationResult> UpdateUserRolesLegacyAsync(
+        Guid loginGuid,
+        UpdateUserRolesScopesRequest request,
+        string expectedAccessEtag,
+        Guid actorGuid,
+        string actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<IReadOnlyList<ZoneCatalogItem>> GetZoneCatalogAsync(CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<CreateBranchResult> CreateLocationSafelyAsync(
+        UpsertLocationRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<BranchLinkResult> AssignLocationZoneSafelyAsync(
+        int locationId,
+        AssignLocationZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<BranchLinkResult> RemoveLocationZoneSafelyAsync(
+        int locationId,
+        int zoneId,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task SetUserSessionLimitAuditedAsync(
+        Guid loginGuid,
+        int maxSessions,
+        string policy,
+        Guid updatedBy,
+        string updatedByUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        SetUserSessionLimitAsync(loginGuid, maxSessions, policy, updatedBy, cancellationToken);
+
+    Task<ZoneMutationResult> CreateZoneAsync(
+        CreateZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<ZoneMutationResult> UpdateZoneAsync(
+        int zoneId,
+        UpdateZoneRequest request,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    Task<ZoneMutationResult> DeleteZoneAsync(
+        int zoneId,
+        string? expectedZoneName,
+        Guid? actorGuid,
+        string? actorUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
 }

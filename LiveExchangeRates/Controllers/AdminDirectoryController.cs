@@ -1,7 +1,10 @@
 using LiveExchangeRates.Models.Auth;
+using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Repositories.Interfaces;
 using LiveExchangeRates.Services.Auth;
+using LiveExchangeRates.Services.Interfaces;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 
 namespace LiveExchangeRates.Controllers;
 
@@ -12,12 +15,30 @@ public sealed class AdminDirectoryController : ControllerBase
 {
     private readonly IAuthRepository _authRepo;
     private readonly IRevocationEpochTracker _epochTracker;
+    private readonly LiveDisplayOptions _options;
+    private readonly ILiveDisplaySnapshotStore? _snapshotStore;
 
-    public AdminDirectoryController(IAuthRepository authRepo, IRevocationEpochTracker epochTracker)
+    public AdminDirectoryController(
+        IAuthRepository authRepo,
+        IRevocationEpochTracker epochTracker,
+        IOptions<LiveDisplayOptions>? options = null,
+        ILiveDisplaySnapshotStore? snapshotStore = null)
     {
         _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
         _epochTracker = epochTracker ?? throw new ArgumentNullException(nameof(epochTracker));
+        _options = options?.Value ?? new LiveDisplayOptions();
+        _snapshotStore = snapshotStore;
     }
+
+    private IActionResult? ReadOnlyPausedResult() =>
+        _options.AdminAccessReadOnly
+            ? StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                ok = false,
+                code = "ADMIN_WRITE_PAUSED",
+                error = "Administration changes are temporarily in read-only mode. Reload later or contact the recovery owner."
+            })
+            : null;
 
     [HttpGet("locations")]
     public async Task<IActionResult> GetLocations(CancellationToken cancellationToken)
@@ -35,14 +56,28 @@ public sealed class AdminDirectoryController : ControllerBase
         }
 
         var all = await _authRepo.GetLocationsAsync(cancellationToken);
-        var filtered = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor) || principal.HasGlobalScope
+        var isGlobalReader = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor) || principal.HasGlobalScope;
+        var filtered = isGlobalReader
             ? all
             : all.Where(l => principal.AllowedLocationIds.Contains(l.Id)
-                || principal.Allows("devices.read",location:l.Id) || principal.Allows("display.read",location:l.Id)
-                || l.Zones.Any(z => principal.Allows("devices.read",z.ZoneId)
-                    || principal.Scopes.Any(sc=>sc.ScopeType=="ZONE" && sc.ZoneId==z.ZoneId))).ToArray();
+                || principal.Allows("devices.read", location: l.Id) || principal.Allows("display.read", location: l.Id)
+                || l.Zones.Any(z => principal.Allows("devices.read", z.ZoneId)
+                    || principal.Scopes.Any(sc => sc.ScopeType == "ZONE" && sc.ZoneId == z.ZoneId))).ToArray();
 
-        return Ok(new { ok = true, locations = filtered });
+        IReadOnlyList<ZoneCatalogItem> zoneCatalog;
+        try
+        {
+            var allZones = await _authRepo.GetZoneCatalogAsync(cancellationToken);
+            zoneCatalog = isGlobalReader
+                ? allZones
+                : allZones.Where(z => principal.CanViewZone(z.ZoneId) || filtered.Any(l => l.Zones.Any(lz => lz.ZoneId == z.ZoneId))).ToArray();
+        }
+        catch (NotSupportedException)
+        {
+            zoneCatalog = [];
+        }
+
+        return Ok(new { ok = true, readOnly = _options.AdminAccessReadOnly, locations = filtered, zoneCatalog });
     }
 
     [HttpPut("locations")]
@@ -52,14 +87,20 @@ public sealed class AdminDirectoryController : ControllerBase
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
 
         if (request is null || string.IsNullOrWhiteSpace(request.Location) || string.IsNullOrWhiteSpace(request.Company))
         {
             return BadRequest(new { ok = false, error = "Location and Company are required." });
         }
 
-        var saved = await _authRepo.UpsertLocationAsync(request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
-        return Ok(new { ok = true, location = saved });
+        var res = await _authRepo.CreateLocationSafelyAsync(request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        return Ok(new { ok = true, location = res.Location });
     }
 
     [HttpPut("locations/{locationId:int}/zones")]
@@ -72,15 +113,20 @@ public sealed class AdminDirectoryController : ControllerBase
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
 
         if (request is null || request.ZoneId <= 0 || string.IsNullOrWhiteSpace(request.DisplayType))
         {
             return BadRequest(new { ok = false, error = "ZoneId and DisplayType are required." });
         }
 
-        var (ok, error) = await _authRepo.AssignLocationZoneAsync(locationId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
-        if (!ok) return BadRequest(new { ok = false, error });
-        return Ok(new { ok = true });
+        var res = await _authRepo.AssignLocationZoneSafelyAsync(locationId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        return Ok(new { ok = true, noOp = res.NoOp, message = res.Message });
     }
 
     [HttpDelete("locations/{locationId:int}/zones/{zoneId:int}")]
@@ -90,10 +136,99 @@ public sealed class AdminDirectoryController : ControllerBase
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
 
-        var (ok, error) = await _authRepo.RemoveLocationZoneAsync(locationId, zoneId, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
-        if (!ok) return NotFound(new { ok = false, error });
-        return Ok(new { ok = true });
+        var res = await _authRepo.RemoveLocationZoneSafelyAsync(locationId, zoneId, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        return Ok(new { ok = true, message = res.Message });
+    }
+
+    [HttpPost("zones")]
+    public async Task<IActionResult> CreateZone([FromBody] CreateZoneRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (request is null || string.IsNullOrWhiteSpace(request.ZoneName) || string.IsNullOrWhiteSpace(request.DisplayType))
+        {
+            return BadRequest(new { ok = false, error = "ZoneName and DisplayType are required." });
+        }
+
+        var res = await _authRepo.CreateZoneAsync(request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        if (_snapshotStore is not null)
+        {
+            await _snapshotStore.RefreshZonesAsync(cancellationToken);
+            if (res.Zone is not null)
+            {
+                await _snapshotStore.RefreshZoneAsync(res.Zone.ZoneId, cancellationToken);
+            }
+        }
+
+        return Ok(new { ok = true, message = res.Message, zone = res.Zone });
+    }
+
+    [HttpPut("zones/{zoneId:int}")]
+    public async Task<IActionResult> UpdateZone(int zoneId, [FromBody] UpdateZoneRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (request is null || string.IsNullOrWhiteSpace(request.ZoneName))
+        {
+            return BadRequest(new { ok = false, error = "ZoneName is required." });
+        }
+
+        var res = await _authRepo.UpdateZoneAsync(zoneId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        if (_snapshotStore is not null)
+        {
+            await _snapshotStore.RefreshZonesAsync(cancellationToken);
+            await _snapshotStore.RefreshZoneAsync(zoneId, cancellationToken);
+        }
+
+        return Ok(new { ok = true, message = res.Message, zone = res.Zone });
+    }
+
+    [HttpDelete("zones/{zoneId:int}")]
+    public async Task<IActionResult> DeleteZone(int zoneId, [FromQuery] string? confirmName = null, CancellationToken cancellationToken = default)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var res = await _authRepo.DeleteZoneAsync(zoneId, confirmName, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        if (_snapshotStore is not null)
+        {
+            await _snapshotStore.RefreshZonesAsync(cancellationToken);
+        }
+
+        return Ok(new { ok = true, message = res.Message });
     }
 
     [HttpGet("users")]
@@ -105,15 +240,15 @@ public sealed class AdminDirectoryController : ControllerBase
         if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Auditor)) return Forbid();
 
         var users = await _authRepo.GetUsersAsync(cancellationToken);
-        return Ok(new { ok = true, users, availableRoles = RoleNames.AllHumanRoles });
+        return Ok(new { ok = true, readOnly = _options.AdminAccessReadOnly, users, availableRoles = RoleNames.AllHumanRoles });
     }
 
     private static bool ValidScopes(IReadOnlyList<UserScopeEntry>? scopes) =>
-        scopes != null && scopes.All(s=>s is
-            {ScopeType:"ALL",ZoneId:null,LocationId:null} or
-            {ScopeType:"ZONE",ZoneId:>0,LocationId:null} or
-            {ScopeType:"LOCATION",LocationId:>0,ZoneId:null}) &&
-        (!scopes.Any(s=>s.ScopeType=="ALL") || scopes.Count==1);
+        scopes != null && scopes.All(s => s is
+            { ScopeType: "ALL", ZoneId: null, LocationId: null } or
+            { ScopeType: "ZONE", ZoneId: > 0, LocationId: null } or
+            { ScopeType: "LOCATION", LocationId: > 0, ZoneId: null }) &&
+        (!scopes.Any(s => s.ScopeType == "ALL") || scopes.Count == 1);
 
     [HttpPost("users")]
     public async Task<IActionResult> CreateUser([FromBody] CreateUserRequest? request, CancellationToken cancellationToken)
@@ -122,6 +257,7 @@ public sealed class AdminDirectoryController : ControllerBase
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
 
         if (request is null || string.IsNullOrWhiteSpace(request.Username) || string.IsNullOrEmpty(request.Password))
         {
@@ -132,8 +268,9 @@ public sealed class AdminDirectoryController : ControllerBase
             return BadRequest(new { ok = false, error = "Password must be at least 10 characters long." });
         }
 
-        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r=>!RoleNames.AllHumanRoles.Contains(r)))
-            return BadRequest(new { error="Choose a built-in role, then attach custom roles in Access Control." });
+        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r)))
+            return BadRequest(new { ok = false, error = "Choose a built-in role and deliberate scope before creating an account." });
+
         var hash = PasswordHasher.Hash(request.Password);
         var (ok, error, user) = await _authRepo.CreateUserAsync(request, hash, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
         if (!ok) return BadRequest(new { ok = false, error });
@@ -150,17 +287,47 @@ public sealed class AdminDirectoryController : ControllerBase
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
 
         if (request is null) return BadRequest(new { ok = false, error = "Request body required." });
 
-        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r=>!RoleNames.AllHumanRoles.Contains(r))
-            || request.Status is not (0 or 1) || request.Scopes is null)
-            return BadRequest(new {error="Invalid role or status."});
-        var (ok, error) = await _authRepo.UpdateUserRolesAndScopesAsync(loginGuid, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
-        if (!ok) return NotFound(new { ok = false, error });
-        var epoch = await _authRepo.GetRevocationEpochAsync(cancellationToken);
-        _epochTracker.NotifyLocalBump(epoch);
-        return Ok(new { ok = true });
+        var preStatus = AuthCookieHelper.TryParseStrongIfMatch(HttpContext, "acc-", out var token);
+        if (preStatus == PreconditionStatus.Missing)
+        {
+            var code = _options.RejectLegacyUnversionedAdminWrites ? "CLIENT_RELOAD_REQUIRED" : "PRECONDITION_REQUIRED";
+            return StatusCode(StatusCodes.Status428PreconditionRequired, new
+            {
+                ok = false,
+                code,
+                error = "This portal tab is out of date. Reload the page to get the latest version before editing user access."
+            });
+        }
+        if (preStatus != PreconditionStatus.Valid || token is null)
+        {
+            return BadRequest(new { ok = false, code = "MALFORMED_ETAG", error = "Supply a single strong If-Match ETag header." });
+        }
+
+        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r))
+            || request.Status is not (0 or 1))
+            return BadRequest(new { ok = false, error = "Invalid role, scope, or status." });
+
+        var res = await _authRepo.UpdateUserRolesLegacyAsync(
+            loginGuid,
+            request,
+            AuthCookieHelper.FormatStrongETag("acc-", token),
+            principal.LoginGuid!.Value,
+            principal.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            cancellationToken);
+
+        if (res.StatusCode == 200)
+        {
+            if (res.NewEpoch.HasValue) _epochTracker.NotifyLocalBump(res.NewEpoch.Value);
+            if (res.Snapshot is not null) Response.Headers.ETag = res.Snapshot.AccessEtag;
+            return Ok(new { ok = true, noOp = res.NoOp });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
     }
 
     [HttpPost("users/{loginGuid:guid}/revoke")]
@@ -170,6 +337,7 @@ public sealed class AdminDirectoryController : ControllerBase
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
 
         var epoch = await _authRepo.RevokeAllUserSessionsAsync(loginGuid, cancellationToken);
         _epochTracker.NotifyLocalBump(epoch);

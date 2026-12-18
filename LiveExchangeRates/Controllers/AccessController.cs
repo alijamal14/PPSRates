@@ -1,195 +1,680 @@
 using System.Data;
 using System.Data.Common;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using LiveExchangeRates.Models.Auth;
+using LiveExchangeRates.Models.Configuration;
 using LiveExchangeRates.Repositories.Interfaces;
 using LiveExchangeRates.Services.Auth;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
 
 namespace LiveExchangeRates.Controllers;
 
 [ApiController, Route("api/v1/admin")]
-public sealed class AccessController(ISqlConnectionFactory db, IAuthRepository auth, IRevocationEpochTracker epoch, TotpService totp) : ControllerBase
+public sealed class AccessController(
+    ISqlConnectionFactory db,
+    IAuthRepository auth,
+    IRevocationEpochTracker epoch,
+    TotpService totp,
+    IOptions<LiveDisplayOptions>? options = null) : ControllerBase
 {
-    static readonly string[] Keys = ["pricing.read","pricing.write","devices.read","devices.pair","devices.revoke","display.read","display.draft","display.publish","display.restore","display.announcements"];
-    public record RoleEdit(int Id,string Name,string Description,bool Enabled,string[] Permissions);
-    public record Assignment(Guid UserId,int RoleId,string Scope,int ScopeId,bool Remove);
-    public record Reset(string CurrentPassword,string Code,string NewPassword);
-    public record Profile(string Username,string DisplayName);
+    private readonly LiveDisplayOptions _options = options?.Value ?? new LiveDisplayOptions();
 
-    PpsPrincipal? Admin()
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public record RoleEdit(int Id, string Name, string Description, bool Enabled, string[] Permissions);
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public record Assignment(Guid UserId, int RoleId, string Scope, int ScopeId, bool Remove);
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public record Reset(string CurrentPassword, string Code, string NewPassword);
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public record Profile(string Username, string DisplayName);
+
+    private bool TryRequireHumanRoles(out PpsPrincipal actor, out IActionResult? denied, params string[] allowedRoles)
     {
-        Response.Headers.CacheControl="private, no-store";
-        var p=AuthCookieHelper.GetPrincipal(HttpContext);
-        return p is { IsDevice:false,LoginGuid:not null } && p.IsInRole(RoleNames.SuperAdmin) ? p : null;
+        Response.Headers.CacheControl = "private, no-store";
+        var p = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (p is null)
+        {
+            actor = null!;
+            denied = Unauthorized(new { ok = false, error = "Authentication required." });
+            return false;
+        }
+
+        if (p.IsDevice || p.LoginGuid is null || !p.IsInRole(allowedRoles))
+        {
+            actor = null!;
+            denied = StatusCode(403, new { ok = false, error = "Forbidden." });
+            return false;
+        }
+
+        actor = p;
+        denied = null;
+        return true;
     }
 
-    static DbCommand Query(DbConnection c, DbTransaction? tx,string sql,params (string key,object value)[] args)
+    private IActionResult? ReadOnlyPausedResult() =>
+        _options.AdminAccessReadOnly
+            ? StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                ok = false,
+                code = "ADMIN_WRITE_PAUSED",
+                error = "Administration changes are temporarily in read-only mode. Please reload later or contact the recovery owner."
+            })
+            : null;
+
+    private IActionResult PreconditionErrorResult(PreconditionStatus status, string missingCode, string missingMessage) =>
+        status == PreconditionStatus.Missing
+            ? StatusCode(StatusCodes.Status428PreconditionRequired, new { ok = false, code = missingCode, error = missingMessage })
+            : BadRequest(new { ok = false, code = "MALFORMED_ETAG", error = "Supply a single strong If-Match ETag header." });
+
+    private static DbCommand Query(DbConnection c, DbTransaction? tx, string sql, params (string key, object value)[] args)
     {
-        var cmd=c.CreateCommand();
-        cmd.Transaction=tx;
-        cmd.CommandText=sql;
-        foreach(var (key,value) in args){
-            var param=cmd.CreateParameter();
-            param.ParameterName="@"+key;
-            param.Value=value;
+        var cmd = c.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (key, value) in args)
+        {
+            var param = cmd.CreateParameter();
+            param.ParameterName = "@" + key;
+            param.Value = value;
             cmd.Parameters.Add(param);
         }
         return cmd;
     }
 
     [HttpGet("events")]
-    public async Task<IActionResult> Events([FromQuery] string? entity,[FromQuery] string? search,
-        [FromQuery] int offset,[FromQuery] int size,[FromQuery] bool oldest,CancellationToken ct)
+    public async Task<IActionResult> Events([FromQuery] string? entity, [FromQuery] string? search,
+        [FromQuery] int offset, [FromQuery] int size, [FromQuery] bool oldest, CancellationToken ct)
     {
-        Response.Headers.CacheControl="private, no-store";
-        var actor=AuthCookieHelper.GetPrincipal(HttpContext);
-        if(actor is null || actor.IsDevice || !actor.IsInRole(RoleNames.SuperAdmin,RoleNames.Auditor,RoleNames.TreasuryAdmin))
-            return StatusCode(403);
-        if(offset<0 || size is not (10 or 25 or 50 or 100))return BadRequest();
-        await using var c=await db.CreateOpenConnectionAsync(ct);
-        var order=oldest?"ASC":"DESC";
-        await using var cmd=Query(c,null,$@"SELECT OccurredAtUtc,ActorUsername,Action,EntityType,EntityId,IpAddress,COUNT(*) OVER()
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Auditor, RoleNames.TreasuryAdmin))
+            return denied!;
+        if (offset < 0 || size is not (10 or 25 or 50 or 100)) return BadRequest();
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        var order = oldest ? "ASC" : "DESC";
+        await using var cmd = Query(c, null, $@"SELECT OccurredAtUtc,ActorUsername,Action,EntityType,EntityId,IpAddress,COUNT(*) OVER()
 FROM audit.ChangeLog WHERE (@Entity='' OR EntityType=@Entity)
 AND (@Search='' OR CHARINDEX(@Search,CONCAT(ActorUsername,' ',Action,' ',EntityType,':',EntityId))>0)
 ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY",
-            ("Entity",entity??""),("Search",search?.Trim()??""),("Skip",offset),("Take",size));
-        var entries=new List<object>();int total=0;
-        await using var reader=await cmd.ExecuteReaderAsync(ct);
-        while(await reader.ReadAsync(ct)){
-            total=reader.GetInt32(6);
-            entries.Add(new {occurredAtUtc=DateTime.SpecifyKind(reader.GetDateTime(0),DateTimeKind.Utc),
-                actorUsername=reader[1].ToString(),action=reader.GetString(2),entityType=reader.GetString(3),
-                entityId=reader.GetString(4),ipAddress=reader[5].ToString()});
+            ("Entity", entity ?? ""), ("Search", search?.Trim() ?? ""), ("Skip", offset), ("Take", size));
+        var entries = new List<object>();
+        int total = 0;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            total = reader.GetInt32(6);
+            entries.Add(new
+            {
+                occurredAtUtc = DateTime.SpecifyKind(reader.GetDateTime(0), DateTimeKind.Utc),
+                actorUsername = reader[1].ToString(),
+                action = reader.GetString(2),
+                entityType = reader.GetString(3),
+                entityId = reader.GetString(4),
+                ipAddress = reader[5].ToString()
+            });
         }
-        return Ok(new {total,entries});
+        return Ok(new { total, entries });
+    }
+
+    [HttpGet("permissions")]
+    public async Task<IActionResult> PermissionsCatalogue(CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Auditor))
+            return denied!;
+
+        var customRoles = await auth.GetCustomRolesCatalogAsync(includeDistinctCounts: false, ct);
+        return Ok(new
+        {
+            ok = true,
+            keys = PermissionCatalogue.Keys,
+            builtInRoles = PermissionCatalogue.BuiltInRoles,
+            customRoles = customRoles.Select(r => new
+            {
+                id = r.Id,
+                name = r.Name,
+                description = r.Description,
+                enabled = r.Enabled,
+                permissions = r.Permissions
+            }).ToArray(),
+            adminPages = new[]
+            {
+                new { id = "users", label = "Users", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } },
+                new { id = "roles", label = "Roles", allowedRoles = new[] { RoleNames.SuperAdmin }, readOnlyFor = Array.Empty<string>() },
+                new { id = "permissions", label = "Permissions", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } },
+                new { id = "branches", label = "Branches", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } },
+                new { id = "zones", label = "Zones", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } }
+            }
+        });
     }
 
     [HttpGet("roles")]
     public async Task<IActionResult> List(CancellationToken ct)
     {
-        if(Admin()==null)return StatusCode(403);
-        await using var c=await db.CreateOpenConnectionAsync(ct);
-        await using var cmd=Query(c,null,@"SELECT R.RoleId,R.RoleName,R.Description,C.Enabled,
-(SELECT STRING_AGG(P.PermissionKey,',') FROM auth.RolePermissions P WHERE P.RoleId=R.RoleId)
-FROM auth.Roles R JOIN auth.CustomRoles C ON C.RoleId=R.RoleId ORDER BY R.RoleName;
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+
+        var roleCatalog = await auth.GetCustomRolesCatalogAsync(includeDistinctCounts: true, ct);
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        await using var cmd = Query(c, null, @"
 SELECT LoginGUID,RoleId,ScopeType,ScopeId FROM auth.RoleScopes;
-SELECT S.LoginGUID,S.LastSeenAtUtc,S.IpAddress FROM auth.Sessions S JOIN dbo.LoginUsers U ON S.LoginGUID=U.LoginGUID
+SELECT S.LoginGUID,S.LastSeenAtUtc,S.IpAddress,S.SessionId,S.CreatedAtUtc,S.UserAgent FROM auth.Sessions S JOIN dbo.LoginUsers U ON S.LoginGUID=U.LoginGUID
 WHERE S.SecurityStamp=U.SecurityStamp AND S.RevokedAtUtc IS NULL AND S.ExpiresAtUtc>SYSUTCDATETIME()
 AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
 ");
-        await using var reader=await cmd.ExecuteReaderAsync(ct);
-        var roles=new List<object>();
-        while(await reader.ReadAsync(ct))
-            roles.Add(new {id=reader.GetInt32(0),name=reader.GetString(1),description=reader[2].ToString(),enabled=reader.GetBoolean(3),permissions=reader[4].ToString()!.Split(',',StringSplitOptions.RemoveEmptyEntries)});
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var assignments = new List<Assignment>();
+        while (await reader.ReadAsync(ct))
+            assignments.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetInt32(3), false));
         await reader.NextResultAsync(ct);
-        var assignments=new List<Assignment>();
-        while(await reader.ReadAsync(ct))
-            assignments.Add(new(reader.GetGuid(0),reader.GetInt32(1),reader.GetString(2),reader.GetInt32(3),false));
-        await reader.NextResultAsync(ct);
-        var sessions=new List<object>();
-        while(await reader.ReadAsync(ct))
-            sessions.Add(new {userId=reader.GetGuid(0),lastSeen=DateTime.SpecifyKind(reader.GetDateTime(1),DateTimeKind.Utc),ip=reader[2].ToString()});
-        return Ok(new {keys=Keys,roles,assignments,sessions});
+        var sessions = new List<object>();
+        while (await reader.ReadAsync(ct))
+        {
+            var rawUa = reader.IsDBNull(5) ? null : reader.GetString(5);
+            string? loc = null;
+            string? ua = rawUa;
+            if (!string.IsNullOrEmpty(rawUa))
+            {
+                var idx = rawUa.IndexOf(" || ", StringComparison.Ordinal);
+                if (idx >= 0) { loc = rawUa[..idx].Trim(); ua = rawUa[(idx + 4)..].Trim(); }
+            }
+            sessions.Add(new
+            {
+                userId = reader.GetGuid(0),
+                lastSeen = DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc),
+                ip = reader[2].ToString(),
+                sessionId = reader.GetGuid(3),
+                createdAtUtc = DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc),
+                location = loc,
+                userAgent = ua
+            });
+        }
+        var sessionLimits = (await auth.GetAllUserSessionLimitsAsync(ct)).ToDictionary(kv => kv.Key.ToString(), kv => new { maxSessions = kv.Value.MaxSessions, policy = kv.Value.Policy });
+        return Ok(new
+        {
+            keys = PermissionCatalogue.AllKeys,
+            readOnly = _options.AdminAccessReadOnly,
+            roles = roleCatalog.Select(r => new
+            {
+                id = r.Id,
+                name = r.Name,
+                description = r.Description,
+                enabled = r.Enabled,
+                permissions = r.Permissions,
+                revision = r.Revision,
+                distinctAssigneeCount = r.DistinctAssigneeCount
+            }).ToArray(),
+            assignments,
+            sessions,
+            sessionLimits
+        });
     }
 
-    async Task<IActionResult> Mutate(PpsPrincipal actor,string action,Guid? user,int role,string sql,object detail,CancellationToken ct,params (string,object)[] args)
+    [HttpGet("users/{id:guid}/access")]
+    public async Task<IActionResult> GetUserAccess(Guid id, CancellationToken ct)
     {
-        await using var c=await db.CreateOpenWriteConnectionAsync(ct);
-        await using var tx=await c.BeginTransactionAsync(IsolationLevel.Serializable,ct);
-        try {
-            await using var cmd=Query(c,tx,sql+@"
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+
+        var snapshot = await auth.GetUserAccessSnapshotAsync(id, ct);
+        if (snapshot is null)
+            return NotFound(new { ok = false, code = "USER_NOT_FOUND", error = "User not found." });
+
+        Response.Headers.ETag = snapshot.AccessEtag;
+        return Ok(new
+        {
+            ok = true,
+            user = snapshot,
+            capabilities = new
+            {
+                permanentUserDeletion = _options.AllowPermanentUserDeletion,
+                adminAccessReadOnly = _options.AdminAccessReadOnly
+            }
+        });
+    }
+
+    [HttpPut("users/{id:guid}/access")]
+    public async Task<IActionResult> UpdateUserAccess(Guid id, [FromBody] UpdateUserAccessRequest? request, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var preStatus = AuthCookieHelper.TryParseStrongIfMatch(HttpContext, "acc-", out var token);
+        if (preStatus != PreconditionStatus.Valid || token is null)
+            return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the user's current access ETag.");
+
+        if (request is null || request.Roles is null || request.Scopes is null || request.CustomGrants is null)
+            return BadRequest(new { ok = false, error = "Roles, Scopes, and CustomGrants are required." });
+
+        if (request.Roles.Count == 0 || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r.Trim(), StringComparer.Ordinal)))
+            return BadRequest(new { ok = false, error = "Choose at least one valid built-in role." });
+
+        if (!ValidScopes(request.Scopes))
+            return BadRequest(new { ok = false, error = "Scopes must be exclusive ALL or valid ZONE/LOCATION targets." });
+
+        if (request.CustomGrants.Any(g => g.RoleId <= 0 || (g.Scope == "ALL" ? g.ScopeId != 0 : g.Scope is not ("ZONE" or "LOCATION") || g.ScopeId <= 0)))
+            return BadRequest(new { ok = false, error = "Each custom grant must specify a valid role and scope target." });
+
+        var res = await auth.UpdateUserAccessAsync(
+            id,
+            request,
+            AuthCookieHelper.FormatStrongETag("acc-", token),
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200 && res.Snapshot is not null)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            Response.Headers.ETag = res.Snapshot.AccessEtag;
+            return Ok(new { ok = true, noOp = res.NoOp, user = res.Snapshot });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message, user = res.Snapshot });
+    }
+
+    [HttpPut("users/{id:guid}/status")]
+    public async Task<IActionResult> UpdateUserStatus(Guid id, [FromBody] UpdateUserStatusRequest? request, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var preStatus = AuthCookieHelper.TryParseStrongIfMatch(HttpContext, "acc-", out var token);
+        if (preStatus != PreconditionStatus.Valid || token is null)
+            return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the user's current access ETag.");
+
+        if (request is null || request.Status is not (0 or 1))
+            return BadRequest(new { ok = false, error = "Status must be 0 or 1." });
+
+        var res = await auth.UpdateUserStatusAsync(
+            id,
+            request.Status,
+            AuthCookieHelper.FormatStrongETag("acc-", token),
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200 && res.Snapshot is not null)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            Response.Headers.ETag = res.Snapshot.AccessEtag;
+            return Ok(new { ok = true, noOp = res.NoOp, user = res.Snapshot });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message, user = res.Snapshot });
+    }
+
+    [HttpPut("users/{id:guid}/session-limit")]
+    public async Task<IActionResult> SetSessionLimit(Guid id, SessionLimitRequest input, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (input.MaxSessions < 0 || input.MaxSessions > 20)
+            return BadRequest(new { error = "Max sessions must be between 0 (unlimited) and 20." });
+        var policy = string.Equals(input.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
+        await auth.SetUserSessionLimitAuditedAsync(
+            id,
+            input.MaxSessions,
+            policy,
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+        return Ok(new { ok = true, maxSessions = input.MaxSessions, policy });
+    }
+
+    [HttpGet("security-overview")]
+    public async Task<IActionResult> SecurityOverview(CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor))
+            return denied!;
+
+        var limits = await auth.GetAllUserSessionLimitsAsync(ct);
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        await using var cmd = Query(c, null, @"
+SELECT S.SessionId, S.LoginGUID, U.LoginUser, U.LoginName, ISNULL(U.TotpEnabled, 0) AS TotpEnabled,
+       S.IpAddress, S.UserAgent, S.CreatedAtUtc, S.LastSeenAtUtc,
+       (SELECT STRING_AGG(R.RoleName, ',') FROM auth.UserRoles UR JOIN auth.Roles R ON R.RoleId = UR.RoleId WHERE UR.LoginGUID = U.LoginGUID) AS Roles
+FROM auth.Sessions S
+JOIN dbo.LoginUsers U ON U.LoginGUID = S.LoginGUID
+WHERE S.SecurityStamp = U.SecurityStamp
+  AND S.RevokedAtUtc IS NULL
+  AND S.ExpiresAtUtc > SYSUTCDATETIME()
+  AND S.AbsoluteExpiresAtUtc > SYSUTCDATETIME()
+  AND ISNULL(U.Status, 1) = 1
+ORDER BY S.LastSeenAtUtc DESC;
+
+SELECT COUNT(*) FROM dbo.LoginUsers WHERE ISNULL(Status, 1) = 1;
+SELECT COUNT(*) FROM dbo.LoginUsers WHERE ISNULL(Status, 1) = 1 AND ISNULL(TotpEnabled, 0) = 1;
+SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'LOGIN_FAILED' AND OccurredAtUtc >= DATEADD(hour, -24, SYSUTCDATETIME());
+SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND OccurredAtUtc >= DATEADD(hour, -24, SYSUTCDATETIME());
+");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var activeSessions = new List<object>();
+        var distinctUsers = new HashSet<Guid>();
+        while (await reader.ReadAsync(ct))
+        {
+            var userId = reader.GetGuid(1);
+            distinctUsers.Add(userId);
+            var rawUa = reader.IsDBNull(6) ? null : reader.GetString(6);
+            string? loc = null; string? ua = rawUa;
+            if (!string.IsNullOrEmpty(rawUa))
+            {
+                var idx = rawUa.IndexOf(" || ", StringComparison.Ordinal);
+                if (idx >= 0) { loc = rawUa[..idx].Trim(); ua = rawUa[(idx + 4)..].Trim(); }
+            }
+            var rolesArr = reader.IsDBNull(9) ? Array.Empty<string>() : reader.GetString(9).Split(',', StringSplitOptions.RemoveEmptyEntries);
+            limits.TryGetValue(userId, out var lim);
+            activeSessions.Add(new
+            {
+                sessionId = reader.GetGuid(0),
+                userId,
+                username = reader[2].ToString(),
+                displayName = reader[3].ToString(),
+                totpEnabled = Convert.ToInt32(reader[4]) == 1,
+                ipAddress = reader.IsDBNull(5) ? null : reader.GetString(5),
+                location = loc,
+                userAgent = ua,
+                createdAtUtc = DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
+                lastSeenAtUtc = DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
+                roles = rolesArr,
+                maxSessions = lim?.MaxSessions ?? 0,
+                sessionPolicy = lim?.Policy ?? "evict_oldest"
+            });
+        }
+        await reader.NextResultAsync(ct); int totalActiveUsers = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+        await reader.NextResultAsync(ct); int usersWith2FA = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+        await reader.NextResultAsync(ct); int failedLogins24h = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+        await reader.NextResultAsync(ct); int limitEvents24h = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+
+        return Ok(new
+        {
+            summary = new
+            {
+                totalActiveSessions = activeSessions.Count,
+                uniqueActiveUsers = distinctUsers.Count,
+                usersWith2FA,
+                totalActiveUsers,
+                failedLogins24h,
+                limitEvents24h
+            },
+            activeSessions
+        });
+    }
+
+    async Task<IActionResult> Mutate(PpsPrincipal actor, string action, Guid? user, int role, string sql, object detail, CancellationToken ct, params (string, object)[] args)
+    {
+        await using var c = await db.CreateOpenWriteConnectionAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        try
+        {
+            await using var cmd = Query(c, tx, sql + @"
 UPDATE U SET SecurityStamp=NEWID() FROM dbo.LoginUsers U
 WHERE U.LoginGUID=@User OR (@User IS NULL AND EXISTS(SELECT 1 FROM auth.UserRoles A WHERE A.RoleId=@Role AND A.LoginGUID=U.LoginGUID));
 UPDATE auth.RevocationEpoch SET Epoch=Epoch+1,UpdatedAtUtc=SYSUTCDATETIME() WHERE Id=1;
 INSERT audit.ChangeLog(ActorLoginGUID,ActorUsername,Action,EntityType,EntityId,AfterJson,IpAddress)
 VALUES(@Actor,@Name,@Action,CASE WHEN @User IS NULL THEN 'ROLE' ELSE 'USER' END,
 COALESCE(CONVERT(nvarchar(36),@User),CONVERT(nvarchar(20),@Role)),@Detail,@Ip);",
-                ("Actor",actor.LoginGuid!.Value),("Name",actor.Username!),("Action",action),
-                ("User",(object?)user??DBNull.Value),("Role",role),("Detail",JsonSerializer.Serialize(detail)),
-                ("Ip",AuthCookieHelper.GetClientIp(HttpContext)??""));
-            cmd.Parameters["@User"].DbType=DbType.Guid;
-            foreach(var (key,value) in args){
-                var p=cmd.CreateParameter(); p.ParameterName="@"+key;p.Value=value;cmd.Parameters.Add(p);
+                ("Actor", actor.LoginGuid!.Value), ("Name", actor.Username!), ("Action", action),
+                ("User", (object?)user ?? DBNull.Value), ("Role", role), ("Detail", JsonSerializer.Serialize(detail)),
+                ("Ip", AuthCookieHelper.GetClientIp(HttpContext) ?? ""));
+            cmd.Parameters["@User"].DbType = DbType.Guid;
+            foreach (var (key, value) in args)
+            {
+                var p = cmd.CreateParameter(); p.ParameterName = "@" + key; p.Value = value; cmd.Parameters.Add(p);
             }
             await cmd.ExecuteNonQueryAsync(ct);
             await tx.CommitAsync(ct);
-        } catch(DbException){
-            return Conflict(new {error="Change failed. Check for duplicate names, invalid assignments or records in use."});
+        }
+        catch (DbException)
+        {
+            return Conflict(new { error = "Change failed. Check for duplicate names, invalid assignments or records in use." });
         }
         epoch.NotifyLocalBump(await auth.GetRevocationEpochAsync(ct));
-        return Ok(new {ok=true});
+        return Ok(new { ok = true });
     }
 
     [HttpPut("roles")]
-    public async Task<IActionResult> Save(RoleEdit r,CancellationToken ct)
+    public async Task<IActionResult> Save(RoleEdit r, CancellationToken ct)
     {
-        var actor=Admin();if(actor==null)return StatusCode(403);
-        if(string.IsNullOrWhiteSpace(r.Name)||r.Description?.Length>256||RoleNames.AllHumanRoles.Append(RoleNames.DisplayDevice).Contains(r.Name.Trim(),StringComparer.OrdinalIgnoreCase)||r.Name.Trim().Length>64||r.Permissions==null||
-            r.Permissions.Except(Keys).Any()||r.Permissions.Any(k=>!r.Permissions.Contains(k.Split('.')[0]+".read")))
-            return BadRequest(new {error="Use a unique role name and include read access for each selected module."});
-        return await Mutate(actor,"ROLE_SAVED",null,r.Id,@"IF @Role=0 BEGIN
-INSERT auth.Roles(RoleName,Description) VALUES(@Title,@Description);
-SET @Role=CONVERT(int,SCOPE_IDENTITY());
-INSERT auth.CustomRoles(RoleId,Enabled) VALUES(@Role,@Enabled);
-END ELSE BEGIN
-UPDATE auth.CustomRoles SET Enabled=@Enabled WHERE RoleId=@Role;
-IF @@ROWCOUNT<>1 THROW 51000,'Protected role',1;
-UPDATE auth.Roles SET RoleName=@Title,Description=@Description WHERE RoleId=@Role;
-END;
-DELETE auth.RolePermissions WHERE RoleId=@Role;
-INSERT auth.RolePermissions SELECT DISTINCT @Role,value FROM STRING_SPLIT(@Keys,',') WHERE value<>'';",
-            r,ct,("Title",r.Name.Trim()),("Description",r.Description??""),("Enabled",r.Enabled),("Keys",string.Join(",",r.Permissions)));
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (string.IsNullOrWhiteSpace(r.Name)
+            || r.Description?.Length > 256
+            || RoleNames.AllHumanRoles.Append(RoleNames.DisplayDevice).Contains(r.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            || r.Name.Trim().Length > 64
+            || !PermissionCatalogue.ValidateCustomRolePermissions(r.Permissions, out _))
+        {
+            return BadRequest(new { ok = false, error = "Use a unique role name and include read access for each selected module." });
+        }
+
+        byte[]? expectedRev = null;
+        if (r.Id > 0)
+        {
+            var preStatus = AuthCookieHelper.TryParseRoleRevisionIfMatch(HttpContext, out expectedRev);
+            if (preStatus != PreconditionStatus.Valid || expectedRev is null)
+                return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the role's current revision ETag.");
+        }
+        else if (Request.Headers.ContainsKey("If-Match"))
+        {
+            return BadRequest(new { ok = false, code = "MALFORMED_ETAG", error = "Do not supply If-Match when creating a new role." });
+        }
+
+        var res = await auth.SaveCustomRoleAsync(
+            r.Id,
+            r.Name,
+            r.Description ?? "",
+            r.Enabled,
+            r.Permissions,
+            expectedRev,
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200 && res.Role is not null)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            Response.Headers.ETag = res.Role.Revision;
+            return Ok(new { ok = true, noOp = res.NoOp, role = res.Role });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
     }
 
     [HttpDelete("roles/{id:int}")]
-    public async Task<IActionResult> Delete(int id,CancellationToken ct)
+    public async Task<IActionResult> Delete(int id, CancellationToken ct)
     {
-        var actor=Admin();if(actor==null)return StatusCode(403);
-        return await Mutate(actor,"ROLE_DELETED",null,id,@"DELETE auth.RolePermissions WHERE RoleId=@Role;
-DELETE auth.CustomRoles WHERE RoleId=@Role;
-IF @@ROWCOUNT<>1 THROW 51000,'Protected role',1;
-DELETE auth.Roles WHERE RoleId=@Role;",new {id},ct);
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var preStatus = AuthCookieHelper.TryParseRoleRevisionIfMatch(HttpContext, out var expectedRev);
+        if (preStatus != PreconditionStatus.Valid || expectedRev is null)
+            return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the role's current revision ETag.");
+
+        var res = await auth.DeleteCustomRoleAsync(
+            id,
+            expectedRev,
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            return Ok(new { ok = true });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
     }
 
     [HttpPut("assignments")]
-    public async Task<IActionResult> Assign(Assignment a,CancellationToken ct)
+    public async Task<IActionResult> Assign(Assignment a, CancellationToken ct)
     {
-        var actor=Admin();if(actor==null)return StatusCode(403);
-        if(a.Scope=="ALL"?a.ScopeId!=0:a.Scope is not ("LOCATION" or "ZONE")||a.ScopeId<=0)return BadRequest();
-        return await Mutate(actor,"ROLE_ASSIGNED",a.UserId,a.RoleId,a.Remove?@"
-DELETE auth.RoleScopes WHERE LoginGUID=@User AND RoleId=@Role AND ScopeType=@Scope AND ScopeId=@Id;
-IF @@ROWCOUNT<>1 THROW 51000,'Missing grant',1;
-IF NOT EXISTS(SELECT 1 FROM auth.RoleScopes WHERE LoginGUID=@User AND RoleId=@Role)
-DELETE auth.UserRoles WHERE LoginGUID=@User AND RoleId=@Role;":@"
-IF @Scope='LOCATION' AND NOT EXISTS(SELECT 1 FROM dbo.Locations WHERE Id=@Id) THROW 51000,'Unknown branch',1;
-IF @Scope='ZONE' AND NOT EXISTS(SELECT 1 FROM dbo.Zones WHERE ZoneId=@Id) THROW 51000,'Unknown zone',1;
-IF NOT EXISTS(SELECT 1 FROM auth.UserRoles WHERE LoginGUID=@User AND RoleId=@Role)
-INSERT auth.UserRoles(LoginGUID,RoleId,AssignedBy) VALUES(@User,@Role,@Actor);
-INSERT auth.RoleScopes VALUES(@User,@Role,@Scope,@Id);",a,ct,("Scope",a.Scope),("Id",a.ScopeId));
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (a.Scope == "ALL" ? a.ScopeId != 0 : a.Scope is not ("LOCATION" or "ZONE") || a.ScopeId <= 0)
+            return BadRequest(new { ok = false, error = "Invalid scope or target ID." });
+
+        var preStatus = AuthCookieHelper.TryParseStrongIfMatch(HttpContext, "acc-", out var token);
+        if (preStatus == PreconditionStatus.Missing)
+        {
+            var code = _options.RejectLegacyUnversionedAdminWrites ? "CLIENT_RELOAD_REQUIRED" : "PRECONDITION_REQUIRED";
+            return StatusCode(StatusCodes.Status428PreconditionRequired, new { ok = false, code, error = "Your admin session is out of date. Reload the page before saving." });
+        }
+        if (preStatus != PreconditionStatus.Valid || token is null)
+            return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match.");
+
+        var res = await auth.AssignCustomRoleLegacyAsync(
+            a.UserId,
+            a.RoleId,
+            a.Scope,
+            a.ScopeId,
+            a.Remove,
+            AuthCookieHelper.FormatStrongETag("acc-", token),
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            if (!string.IsNullOrEmpty(res.ETag)) Response.Headers.ETag = res.ETag;
+            return Ok(new { ok = true, noOp = res.NoOp });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
     }
 
     [HttpPut("users/{id:guid}")]
-    public async Task<IActionResult> Edit(Guid id,Profile profile,CancellationToken ct)
+    public async Task<IActionResult> Edit(Guid id, Profile profile, CancellationToken ct)
     {
-        var actor=Admin();if(actor==null)return StatusCode(403);
-        if(string.IsNullOrWhiteSpace(profile.Username)||string.IsNullOrWhiteSpace(profile.DisplayName))return BadRequest();
-        return await Mutate(actor,"PROFILE_EDITED",id,0,@"IF EXISTS(SELECT 1 FROM dbo.LoginUsers WHERE LOWER(LTRIM(RTRIM(LoginUser)))=LOWER(@Login) AND LoginGUID<>@User) THROW 51000,'Duplicate',1;
-UPDATE dbo.LoginUsers SET LoginUser=@Login,LoginName=@Display WHERE LoginGUID=@User;
-IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;",profile,ct,("Login",profile.Username.Trim()),("Display",profile.DisplayName.Trim()));
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (string.IsNullOrWhiteSpace(profile.Username) || string.IsNullOrWhiteSpace(profile.DisplayName))
+            return BadRequest(new { ok = false, error = "Username and display name are required." });
+
+        var preStatus = AuthCookieHelper.TryParseStrongIfMatch(HttpContext, "prof-", out var token);
+        if (preStatus != PreconditionStatus.Valid || token is null)
+            return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the user's current profile ETag.");
+
+        var res = await auth.UpdateUserProfileAsync(
+            id,
+            new UpdateUserProfileRequest(profile.Username, profile.DisplayName),
+            AuthCookieHelper.FormatStrongETag("prof-", token),
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200 && res.Snapshot is not null)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            Response.Headers.ETag = res.Snapshot.ProfileEtag;
+            return Ok(new { ok = true, noOp = res.NoOp, user = res.Snapshot });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message, user = res.Snapshot });
     }
 
-    [HttpPost("users/{id:guid}/password"),EnableRateLimiting("LiveDisplayPolicy")]
-    public async Task<IActionResult> Password(Guid id,Reset input,CancellationToken ct)
+    [HttpPost("users/{id:guid}/password"), EnableRateLimiting("LiveDisplayPolicy")]
+    public async Task<IActionResult> Password(Guid id, Reset input, CancellationToken ct)
     {
-        var actor=Admin();if(actor==null||actor.LoginGuid==id)return StatusCode(403);
-        var admin=await auth.GetUserByIdAsync(actor.LoginGuid!.Value,ct);
-        if(admin==null||string.IsNullOrWhiteSpace(input.CurrentPassword)||!PasswordHasher.Verify(input.CurrentPassword,admin.PasswordHashV2)||
-            admin.TotpEnabled && (totp.UnprotectSecret(admin.TotpSecretEnc) is not string secret || !TotpService.VerifyCode(secret,input.Code)))
-            return StatusCode(403);
-        if(string.IsNullOrWhiteSpace(input.NewPassword)||input.NewPassword.Length<10)return BadRequest();
-        return await Mutate(actor,"PASSWORD_RESET",id,0,@"UPDATE dbo.LoginUsers SET PasswordHashV2=@Hash,PendingTotp=NULL,PendingUntil=NULL,FailedLoginCount=0,LockoutEndUtc=NULL WHERE LoginGUID=@User;
-IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;",new {id},ct,("Hash",PasswordHasher.Hash(input.NewPassword)));
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (actor.LoginGuid == id) return StatusCode(403, new { ok = false, error = "Use My security to change your own password." });
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var admin = await auth.GetUserByIdAsync(actor.LoginGuid!.Value, ct);
+        if (admin == null || string.IsNullOrWhiteSpace(input.CurrentPassword) || !PasswordHasher.Verify(input.CurrentPassword, admin.PasswordHashV2) ||
+            admin.TotpEnabled && (totp.UnprotectSecret(admin.TotpSecretEnc) is not string secret || !TotpService.VerifyCode(secret, input.Code)))
+            return StatusCode(403, new { ok = false, error = "Administrator password or authenticator code is invalid." });
+        if (string.IsNullOrWhiteSpace(input.NewPassword) || input.NewPassword.Length < 10)
+            return BadRequest(new { ok = false, error = "New password must be at least 10 characters." });
+        return await Mutate(actor, "PASSWORD_RESET", id, 0, @"UPDATE dbo.LoginUsers SET PasswordHashV2=@Hash,PendingTotp=NULL,PendingUntil=NULL,FailedLoginCount=0,LockoutEndUtc=NULL WHERE LoginGUID=@User;
+IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;", new { id }, ct, ("Hash", PasswordHasher.Hash(input.NewPassword)));
     }
+
+    [HttpPost("users/{id:guid}/totp/reset")]
+    public async Task<IActionResult> ResetUserTotp(Guid id, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+        return await Mutate(actor, "TOTP_RESET", id, 0, @"UPDATE dbo.LoginUsers SET TotpEnabled=0,TotpSecretEnc=NULL,PendingTotp=NULL,PendingUntil=NULL WHERE LoginGUID=@User;
+IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;
+DELETE auth.Sessions WHERE LoginGUID=@User;", new { id }, ct);
+    }
+
+    [HttpDelete("users/{id:guid}")]
+    public async Task<IActionResult> DeleteUser(Guid id, [FromQuery] string? confirmUsername, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        if (!_options.AllowPermanentUserDeletion)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                ok = false,
+                code = "USER_DELETE_DISABLED",
+                error = "Permanent user deletion is unavailable until database deletion checks are enabled."
+            });
+        }
+
+        if (actor.LoginGuid == id)
+            return StatusCode(403, new { ok = false, code = "SELF_DELETE_BLOCKED", error = "You cannot delete your own account." });
+
+        var preStatus = AuthCookieHelper.TryParseStrongIfMatch(HttpContext, "acct-", out var token);
+        if (preStatus != PreconditionStatus.Valid || token is null)
+            return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the account's current deletion ETag.");
+
+        var confirmation = Request.Headers["X-Confirm-Username"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(confirmation)) confirmation = confirmUsername;
+        if (string.IsNullOrWhiteSpace(confirmation))
+            return BadRequest(new { ok = false, code = "CONFIRMATION_REQUIRED", error = "Type the target username to confirm permanent deletion." });
+
+        var res = await auth.DeleteUserAtomicallyAsync(
+            id,
+            confirmation,
+            AuthCookieHelper.FormatStrongETag("acct-", token),
+            actor.LoginGuid!.Value,
+            actor.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            ct);
+
+        if (res.StatusCode == 200)
+        {
+            if (res.NewEpoch.HasValue) epoch.NotifyLocalBump(res.NewEpoch.Value);
+            return Ok(new { ok = true, message = res.Message });
+        }
+
+        return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+    }
+
+    private static bool ValidScopes(IReadOnlyList<UserScopeEntry>? scopes) =>
+        scopes != null && scopes.All(s => s is
+            { ScopeType: "ALL", ZoneId: null, LocationId: null } or
+            { ScopeType: "ZONE", ZoneId: > 0, LocationId: null } or
+            { ScopeType: "LOCATION", LocationId: > 0, ZoneId: null }) &&
+        (!scopes.Any(s => s.ScopeType == "ALL") || scopes.Count == 1);
 }

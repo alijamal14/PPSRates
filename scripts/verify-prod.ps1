@@ -39,6 +39,18 @@ try {
     Write-Output "/rates/api/display-settings -> HTTP $([int]$dsRes.StatusCode)"
     if ([int]$dsRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous settings access.' }
 
+    $sessRes = $client.GetAsync("$PortalBase/rates/api/auth/sessions").GetAwaiter().GetResult()
+    Write-Output "/rates/api/auth/sessions -> HTTP $([int]$sessRes.StatusCode)"
+    if ([int]$sessRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous /auth/sessions.' }
+
+    $secRes = $client.GetAsync("$PortalBase/rates/api/admin/security-overview").GetAwaiter().GetResult()
+    Write-Output "/rates/api/admin/security-overview -> HTTP $([int]$secRes.StatusCode)"
+    if ([int]$secRes.StatusCode -notin @(401, 403)) { throw 'Expected HTTP 401 or 403 for anonymous /admin/security-overview.' }
+
+    $permRes = $client.GetAsync("$PortalBase/rates/api/admin/permissions").GetAwaiter().GetResult()
+    Write-Output "/rates/api/admin/permissions -> HTTP $([int]$permRes.StatusCode)"
+    if ([int]$permRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous /admin/permissions.' }
+
     foreach ($z in @(1, 2)) {
         $zr = $client.GetAsync("$PortalBase/rates/api/LiveRates/display/zones/$z").GetAwaiter().GetResult()
         if ($me.authRequired) {

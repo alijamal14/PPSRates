@@ -9,7 +9,7 @@ using LiveExchangeRates.Repositories.Interfaces;
 
 namespace LiveExchangeRates.Repositories.Implementations;
 
-public sealed class SqlAuthRepository : IAuthRepository
+public sealed partial class SqlAuthRepository : IAuthRepository
 {
     private readonly ISqlConnectionFactory _connectionFactory;
 
@@ -435,6 +435,178 @@ WHERE LoginGUID=@Id AND PendingUntil>SYSUTCDATETIME() AND PendingTotp COLLATE La
         return await cmd.ExecuteNonQueryAsync(ct)==1;
     }
 
+    public async Task<IReadOnlyList<UserSessionSummary>> GetActiveUserSessionsAsync(Guid loginGuid, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT S.SessionId, S.CreatedAtUtc, S.LastSeenAtUtc, S.ExpiresAtUtc, S.IpAddress, S.UserAgent
+FROM auth.Sessions AS S
+JOIN dbo.LoginUsers AS U ON U.LoginGUID = S.LoginGUID
+WHERE S.LoginGUID = @LoginGUID
+  AND S.SecurityStamp = U.SecurityStamp
+  AND S.RevokedAtUtc IS NULL
+  AND S.ExpiresAtUtc > SYSUTCDATETIME()
+  AND S.AbsoluteExpiresAtUtc > SYSUTCDATETIME()
+ORDER BY S.LastSeenAtUtc DESC;";
+        AddGuidParam(cmd, "@LoginGUID", loginGuid);
+        var list = new List<UserSessionSummary>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            list.Add(new UserSessionSummary(
+                reader.GetGuid(0),
+                DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc),
+                DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc),
+                DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5)));
+        }
+        return list;
+    }
+
+    public async Task<(bool Revoked, long Epoch)> RevokeUserSessionByIdAsync(Guid loginGuid, Guid sessionId, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+UPDATE auth.Sessions SET RevokedAtUtc = SYSUTCDATETIME()
+WHERE SessionId = @SessionId AND LoginGUID = @LoginGUID AND RevokedAtUtc IS NULL;
+DECLARE @Rows INT = @@ROWCOUNT;
+IF @Rows > 0
+    UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;
+SELECT @Rows, ISNULL((SELECT Epoch FROM auth.RevocationEpoch WHERE Id = 1), 1);";
+        AddGuidParam(cmd, "@LoginGUID", loginGuid);
+        AddGuidParam(cmd, "@SessionId", sessionId);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            return (reader.GetInt32(0) > 0, reader.GetInt64(1));
+        }
+        return (false, 1);
+    }
+
+    public async Task<(int RevokedCount, long Epoch)> RevokeOtherUserSessionsAsync(Guid loginGuid, Guid keepSessionId, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+UPDATE auth.Sessions SET RevokedAtUtc = SYSUTCDATETIME()
+WHERE LoginGUID = @LoginGUID AND SessionId <> @KeepSessionId AND RevokedAtUtc IS NULL;
+DECLARE @Rows INT = @@ROWCOUNT;
+IF @Rows > 0
+    UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;
+SELECT @Rows, ISNULL((SELECT Epoch FROM auth.RevocationEpoch WHERE Id = 1), 1);";
+        AddGuidParam(cmd, "@LoginGUID", loginGuid);
+        AddGuidParam(cmd, "@KeepSessionId", keepSessionId);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            return (reader.GetInt32(0), reader.GetInt64(1));
+        }
+        return (0, 1);
+    }
+
+    public async Task<long> DisableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+UPDATE dbo.LoginUsers
+SET TotpEnabled = 0, TotpSecretEnc = NULL, PendingTotp = NULL, PendingUntil = NULL, SecurityStamp = NEWID()
+WHERE LoginGUID = @LoginGUID;
+UPDATE auth.Sessions SET RevokedAtUtc = SYSUTCDATETIME()
+WHERE LoginGUID = @LoginGUID AND RevokedAtUtc IS NULL;
+UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() OUTPUT INSERTED.Epoch WHERE Id = 1;";
+        AddGuidParam(cmd, "@LoginGUID", loginGuid);
+        var res = await cmd.ExecuteScalarAsync(cancellationToken);
+        return res is null ? 1 : Convert.ToInt64(res, CultureInfo.InvariantCulture);
+    }
+
+    private sealed class SessionPolicyEnvelope
+    {
+        public Dictionary<string, SessionPolicyEntry>? Users { get; set; }
+    }
+
+    private sealed class SessionPolicyEntry
+    {
+        public int MaxSessions { get; set; }
+        public string? Policy { get; set; }
+    }
+
+    public async Task<Dictionary<Guid, UserSessionLimit>> GetAllUserSessionLimitsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT TOP (1) ConfigJson FROM display.Settings WHERE ScopeType = N'GLOBAL' AND ScopeId = 999;";
+        var json = await cmd.ExecuteScalarAsync(cancellationToken) as string;
+        var map = new Dictionary<Guid, UserSessionLimit>();
+        if (string.IsNullOrWhiteSpace(json)) return map;
+        try
+        {
+            var doc = JsonSerializer.Deserialize<SessionPolicyEnvelope>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (doc?.Users is null) return map;
+            foreach (var (k, v) in doc.Users)
+            {
+                if (Guid.TryParse(k, out var gid) && v is not null && v.MaxSessions > 0)
+                {
+                    var pol = string.Equals(v.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
+                    map[gid] = new UserSessionLimit(Math.Clamp(v.MaxSessions, 1, 20), pol);
+                }
+            }
+        }
+        catch { }
+        return map;
+    }
+
+    public async Task<UserSessionLimit> GetUserSessionLimitAsync(Guid loginGuid, CancellationToken cancellationToken = default)
+    {
+        var all = await GetAllUserSessionLimitsAsync(cancellationToken);
+        return all.TryGetValue(loginGuid, out var lim) ? lim : new UserSessionLimit(0, "evict_oldest");
+    }
+
+    public Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default) =>
+        SetUserSessionLimitAuditedAsync(loginGuid, maxSessions, policy, updatedBy, null, null, cancellationToken);
+
+    public async Task<(IReadOnlyList<Guid> EvictedSessionIds, long Epoch)> EvictOldestUserSessionsAsync(Guid loginGuid, int keepCount, CancellationToken cancellationToken = default)
+    {
+        var safeKeep = Math.Max(0, keepCount);
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+;WITH Ordered AS (
+    SELECT S.SessionId,
+           ROW_NUMBER() OVER (ORDER BY S.LastSeenAtUtc DESC, S.CreatedAtUtc DESC) AS rn
+    FROM auth.Sessions AS S
+    JOIN dbo.LoginUsers AS U ON U.LoginGUID = S.LoginGUID
+    WHERE S.LoginGUID = @LoginGUID
+      AND S.SecurityStamp = U.SecurityStamp
+      AND S.RevokedAtUtc IS NULL
+      AND S.ExpiresAtUtc > SYSUTCDATETIME()
+      AND S.AbsoluteExpiresAtUtc > SYSUTCDATETIME()
+)
+UPDATE S SET RevokedAtUtc = SYSUTCDATETIME()
+OUTPUT INSERTED.SessionId
+FROM auth.Sessions AS S
+JOIN Ordered AS O ON O.SessionId = S.SessionId
+WHERE O.rn > @KeepCount;";
+        AddGuidParam(cmd, "@LoginGUID", loginGuid);
+        AddIntParam(cmd, "@KeepCount", safeKeep);
+
+        var evicted = new List<Guid>();
+        await using (var reader = await cmd.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+                evicted.Add(reader.GetGuid(0));
+        }
+
+        if (evicted.Count == 0)
+            return (evicted, await GetRevocationEpochAsync(cancellationToken));
+
+        var epoch = await IncrementRevocationEpochAsync(cancellationToken);
+        return (evicted, epoch);
+    }
+
     public async Task<long> GetRevocationEpochAsync(CancellationToken cancellationToken = default)
     {
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
@@ -633,6 +805,19 @@ ORDER BY CreatedAtUtc DESC;";
             {
                 await tx.RollbackAsync(cancellationToken);
                 return (false, "Pairing code has expired.", null);
+            }
+
+            // Lock the branch row so concurrent pairing and branch link edits serialize cleanly.
+            await using (var locLock = conn.CreateCommand())
+            {
+                locLock.Transaction = tx;
+                locLock.CommandText = "SELECT Id FROM dbo.Locations WITH (UPDLOCK, HOLDLOCK) WHERE Id = @LocationId;";
+                AddIntParam(locLock, "@LocationId", request.LocationId);
+                if (await locLock.ExecuteScalarAsync(cancellationToken) is null)
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return (false, "Branch location not found.", null);
+                }
             }
 
             // Ensure LocationZones binding exists or validate matching Zone+DisplayType
@@ -933,6 +1118,8 @@ ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END;";
         cmd.CommandText = @"
 SELECT SettingId, ScopeType, ScopeId, Revision, ConfigJson, UpdatedAtUtc, RowVersion
 FROM display.Settings
+WHERE (ScopeType = N'GLOBAL' AND ScopeId = 0)
+   OR (ScopeType IN (N'ZONE', N'LOCATION') AND ScopeId > 0)
 ORDER BY CASE ScopeType WHEN 'GLOBAL' THEN 1 WHEN 'ZONE' THEN 2 ELSE 3 END, ScopeId;";
 
         var list = new List<DisplaySettingsRecord>();
@@ -1134,6 +1321,22 @@ WHERE ScopeType = @ScopeType AND ScopeId = @ScopeId;";
             }
         }
 
+        var deviceCounts = new Dictionary<(int LocationId, int ZoneId), (int Active, int Revoked)>();
+        await using (var dCmd = conn.CreateCommand())
+        {
+            dCmd.CommandText = @"
+SELECT LocationId, ZoneId,
+       SUM(CASE WHEN Status = N'ACTIVE' THEN 1 ELSE 0 END) AS ActiveCount,
+       SUM(CASE WHEN Status = N'REVOKED' THEN 1 ELSE 0 END) AS RevokedCount
+FROM auth.Devices
+GROUP BY LocationId, ZoneId;";
+            await using var dr = await dCmd.ExecuteReaderAsync(cancellationToken);
+            while (await dr.ReadAsync(cancellationToken))
+            {
+                deviceCounts[(dr.GetInt32(0), dr.GetInt32(1))] = (dr.GetInt32(2), dr.GetInt32(3));
+            }
+        }
+
         await using (var zCmd = conn.CreateCommand())
         {
             zCmd.CommandText = @"
@@ -1145,16 +1348,27 @@ ORDER BY LZ.LocationId, LZ.ZoneId;";
             while (await zr.ReadAsync(cancellationToken))
             {
                 var locId = zr.GetInt32(0);
+                var zoneId = zr.GetInt32(1);
                 if (locations.TryGetValue(locId, out var entry))
                 {
-                    entry.Zones.Add(new LocationZoneBinding(locId, zr.GetInt32(1), zr.GetString(2).Trim(), zr.GetString(3).Trim()));
+                    deviceCounts.TryGetValue((locId, zoneId), out var counts);
+                    var isPrimary = entry.PrimaryZoneId.HasValue && entry.PrimaryZoneId.Value == zoneId;
+                    entry.Zones.Add(new LocationZoneBinding(locId, zoneId, zr.GetString(2).Trim(), zr.GetString(3).Trim(), isPrimary, counts.Active, counts.Revoked));
                 }
             }
         }
 
         return locations
             .OrderBy(kv => kv.Key)
-            .Select(kv => new LocationSummary(kv.Key, kv.Value.Name, kv.Value.Company, kv.Value.PrimaryZoneId, kv.Value.Status, kv.Value.Zones))
+            .Select(kv => new LocationSummary(
+                kv.Key,
+                kv.Value.Name,
+                kv.Value.Company,
+                kv.Value.PrimaryZoneId,
+                kv.Value.Status,
+                kv.Value.Zones,
+                PrimaryLinkLocked: true,
+                HasPrimaryInconsistency: !kv.Value.PrimaryZoneId.HasValue || !kv.Value.Zones.Any(z => z.ZoneId == kv.Value.PrimaryZoneId.Value)))
             .ToArray();
     }
 
@@ -1395,6 +1609,22 @@ JOIN auth.Roles AS R ON UR.RoleId = R.RoleId;";
                     await tx.RollbackAsync(cancellationToken);
                     return (false, $"Username '{username}' already exists.", null);
                 }
+            }
+
+            if (request.LocationsId.HasValue)
+            {
+                if (request.LocationsId.Value <= 0 || !await LocationExistsAsync(conn, tx, request.LocationsId.Value, cancellationToken))
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return (false, $"Branch location #{request.LocationsId.Value} does not exist.", null);
+                }
+            }
+
+            var scopeError = await ValidateScopeTargetsAsync(conn, tx, request.Scopes, cancellationToken);
+            if (scopeError is not null)
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return (false, scopeError, null);
             }
 
             var newGuid = Guid.NewGuid();

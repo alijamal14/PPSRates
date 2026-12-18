@@ -1,6 +1,14 @@
 using LiveExchangeRates.Models.Auth;
+using Microsoft.Extensions.Primitives;
 
 namespace LiveExchangeRates.Services.Auth;
+
+public enum PreconditionStatus
+{
+    Missing,
+    Valid,
+    Malformed
+}
 
 public static class AuthCookieHelper
 {
@@ -67,26 +75,105 @@ public static class AuthCookieHelper
     public static string FormatRowVersionETag(byte[] rowVersion) =>
         $"\"rv-{Convert.ToBase64String(rowVersion)}\"";
 
-    public static bool TryParseIfMatchRowVersion(HttpContext context, out byte[]? rowVersion)
-    {
-        rowVersion = null;
-        var raw = context.Request.Headers.IfMatch.FirstOrDefault()?.Trim();
-        if (string.IsNullOrWhiteSpace(raw)) return true; // optional header when not supplied
-        if (raw == "*") return true;
+    public static string FormatStrongETag(string prefix, string token) =>
+        $"\"{prefix}{token}\"";
 
-        if (raw.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+    public static string FormatRoleRevisionETag(byte[] revision) =>
+        $"\"role-{Convert.ToBase64String(revision)}\"";
+
+    public static PreconditionStatus TryParseStrongIfMatch(HttpContext context, string requiredPrefix, out string? token)
+    {
+        token = null;
+        if (!context.Request.Headers.TryGetValue("If-Match", out var values) || StringValues.IsNullOrEmpty(values))
         {
-            raw = raw[2..].Trim();
+            return PreconditionStatus.Missing;
         }
-        raw = raw.Trim('"');
-        if (raw.StartsWith("rv-", StringComparison.Ordinal))
+
+        if (values.Count != 1)
         {
-            raw = raw[3..];
+            return PreconditionStatus.Malformed;
+        }
+
+        var raw = values[0]?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(raw))
+        {
+            return PreconditionStatus.Missing;
+        }
+
+        if (raw == "*" || raw.Contains(',') || raw.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionStatus.Malformed;
+        }
+
+        if (raw.Length < 3 || raw[0] != '"' || raw[^1] != '"')
+        {
+            return PreconditionStatus.Malformed;
+        }
+
+        var inner = raw[1..^1];
+        if (inner.Contains('"') || !inner.StartsWith(requiredPrefix, StringComparison.Ordinal))
+        {
+            return PreconditionStatus.Malformed;
+        }
+
+        var body = inner[requiredPrefix.Length..];
+        if (string.IsNullOrEmpty(body) || !IsSafeETagBody(body))
+        {
+            return PreconditionStatus.Malformed;
+        }
+
+        token = body;
+        return PreconditionStatus.Valid;
+    }
+
+    public static PreconditionStatus TryParseRoleRevisionIfMatch(HttpContext context, out byte[]? revision)
+    {
+        revision = null;
+        var status = TryParseStrongIfMatch(context, "role-", out var body);
+        if (status != PreconditionStatus.Valid || body is null)
+        {
+            return status;
         }
 
         try
         {
-            rowVersion = Convert.FromBase64String(raw);
+            var bytes = Convert.FromBase64String(body);
+            if (bytes.Length != 8)
+            {
+                return PreconditionStatus.Malformed;
+            }
+
+            revision = bytes;
+            return PreconditionStatus.Valid;
+        }
+        catch (FormatException)
+        {
+            return PreconditionStatus.Malformed;
+        }
+    }
+
+    public static bool TryParseIfMatchRowVersion(HttpContext context, out byte[]? rowVersion)
+    {
+        rowVersion = null;
+        if (!context.Request.Headers.TryGetValue("If-Match", out var values) || StringValues.IsNullOrEmpty(values))
+        {
+            return true; // absent header; controllers enforce 428 where required
+        }
+
+        var status = TryParseStrongIfMatch(context, "rv-", out var body);
+        if (status == PreconditionStatus.Missing)
+        {
+            return true;
+        }
+
+        if (status != PreconditionStatus.Valid || body is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            rowVersion = Convert.FromBase64String(body);
             return rowVersion.Length == 8;
         }
         catch (FormatException)
@@ -94,5 +181,17 @@ public static class AuthCookieHelper
             rowVersion = null;
             return false;
         }
+    }
+
+    private static bool IsSafeETagBody(string body)
+    {
+        foreach (var ch in body)
+        {
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch is '+' or '/' or '=' or '_' or '-'))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }

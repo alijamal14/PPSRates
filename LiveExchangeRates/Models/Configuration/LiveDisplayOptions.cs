@@ -65,6 +65,15 @@ public sealed class LiveDisplayOptions
     /// <summary>Optional key for encrypting TOTP secrets at rest (falls back to ZoneSettingsAdminKey hash when unset).</summary>
     public string TotpEncryptionKey { get; set; } = string.Empty;
 
+    /// <summary>Server-side read-only rollback switch pausing admin access, role, and branch mutations.</summary>
+    public bool AdminAccessReadOnly { get; set; }
+
+    /// <summary>Enables permanent user deletion after least-privilege SQL verification passes.</summary>
+    public bool AllowPermanentUserDeletion { get; set; }
+
+    /// <summary>Rejects unversioned legacy admin role/assignment writes during staged client cutover.</summary>
+    public bool RejectLegacyUnversionedAdminWrites { get; set; } = true;
+
     /// <summary>Returns true if anonymous live-display access must be rejected at the current UTC time.</summary>
     public bool IsAuthRequired(DateTime nowUtc) =>
         RequireAuth || nowUtc >= RequireAuthEnforceAfterUtc;
