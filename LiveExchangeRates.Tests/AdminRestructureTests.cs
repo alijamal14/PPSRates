@@ -49,6 +49,7 @@ public sealed class AdminRestructureTests
             repo,
             MakeEpochTracker(),
             new TotpService(Options.Create(new LiveDisplayOptions { TotpEncryptionKey = "unit-test-key" })),
+            new StubIpBanService(),
             Options.Create(opts ?? new LiveDisplayOptions()))
         {
             ControllerContext = new ControllerContext { HttpContext = ctx }
@@ -131,7 +132,13 @@ public sealed class AdminRestructureTests
 
         // BranchStaff alone: cannot pair TVs
         var branchStaff = MakePrincipal(RoleNames.BranchStaff);
-        var pCtrl = new DevicePairingController(repo, MakeEpochTracker(), displayOpts, new StubEnv())
+        var pCtrl = new DevicePairingController(
+            repo,
+            MakeEpochTracker(),
+            new StubIpBanService(),
+            new StubTurnstileVerifier(),
+            displayOpts,
+            new StubEnv())
         {
             ControllerContext = new ControllerContext { HttpContext = WithPrincipal(branchStaff) }
         };
@@ -302,6 +309,33 @@ public sealed class AdminRestructureTests
         public string ApplicationName { get; set; } = "LiveExchangeRates";
         public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+
+    private sealed class StubIpBanService : IIpBanService
+    {
+        public Task<IpBanStatus> GetStatusAsync(string clientIp, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new IpBanStatus(false, null));
+
+        public Task RecordFailedAttemptAsync(string clientIp, string? reason = null, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task ClearFailuresAsync(string clientIp, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<IReadOnlyList<IpBanListEntry>> ListAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<IpBanListEntry>>([]);
+    }
+
+    private sealed class StubTurnstileVerifier : ICloudflareTurnstileVerifier
+    {
+        public bool Result { get; set; } = true;
+
+        public Task<bool> VerifyAsync(
+            string? token,
+            string? clientIp,
+            string? expectedAction = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(Result);
     }
 
     private sealed class FakeAdminAuthRepo : IAuthRepository

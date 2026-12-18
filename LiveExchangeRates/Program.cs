@@ -68,6 +68,11 @@ builder.Services.AddScoped<IAuthRepository, SqlAuthRepository>();
 // Auth & business logic layer
 builder.Services.AddSingleton<TotpService>();
 builder.Services.AddSingleton<IRevocationEpochTracker, RevocationEpochTracker>();
+builder.Services.AddScoped<IIpBanService, SqlIpBanService>();
+builder.Services.AddHttpClient<ICloudflareTurnstileVerifier, CloudflareTurnstileVerifier>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(10);
+});
 builder.Services.AddScoped<ILiveRatesService, LiveRatesService>();
 builder.Services.AddSingleton<ILiveDisplayStreamHub, LiveDisplayStreamHub>();
 builder.Services.AddSingleton<ILiveDisplaySnapshotStore, LiveDisplaySnapshotStore>();

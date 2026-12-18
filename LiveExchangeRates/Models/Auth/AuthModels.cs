@@ -158,7 +158,7 @@ public sealed record DeviceAuthRecord(
     DateTime? LastSeenAtUtc,
     string? LastIp);
 
-public sealed record LoginRequest(string Username, string Password, string? TotpCode);
+public sealed record LoginRequest(string Username, string Password, string? TotpCode, string? TurnstileToken = null);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 public sealed record ConfirmTotpRequest(string Code);
 public sealed record DisableTotpRequest(string CurrentPassword, string Code);
@@ -173,7 +173,7 @@ public sealed record UserSessionSummary(
     string? IpAddress,
     string? UserAgent);
 
-public sealed record StartPairingRequest(string? RequestedName, Guid? DeviceId);
+public sealed record StartPairingRequest(string? RequestedName, Guid? DeviceId, string? TurnstileToken = null);
 
 public sealed record ApprovePairingRequest(
     int LocationId,

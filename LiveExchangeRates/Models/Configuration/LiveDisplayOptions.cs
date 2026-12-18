@@ -74,6 +74,33 @@ public sealed class LiveDisplayOptions
     /// <summary>Rejects unversioned legacy admin role/assignment writes during staged client cutover.</summary>
     public bool RejectLegacyUnversionedAdminWrites { get; set; } = true;
 
+    /// <summary>Enables Cloudflare Turnstile verification on login and device pair-start.</summary>
+    public bool TurnstileEnabled { get; set; }
+
+    /// <summary>Public Turnstile sitekey (also returned to the Rates frontend).</summary>
+    public string TurnstileSiteKey { get; set; } = string.Empty;
+
+    /// <summary>Turnstile siteverify secret (never expose to the browser).</summary>
+    public string TurnstileSecretKey { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Optional hostname allowlist for siteverify (e.g. pakistancurrency.com).
+    /// Empty skips hostname checks. Production should set this without localhost.
+    /// </summary>
+    public string[] TurnstileHostnames { get; set; } = ["pakistancurrency.com", "www.pakistancurrency.com"];
+
+    /// <summary>Enables per-IP failed-attempt bans for login / pair-start.</summary>
+    public bool IpBanEnabled { get; set; } = true;
+
+    /// <summary>Failed attempts within the window before an IP is banned.</summary>
+    public int IpBanMaxFailedAttempts { get; set; } = 5;
+
+    /// <summary>Sliding window (minutes) for counting failed attempts.</summary>
+    public int IpBanAttemptWindowMinutes { get; set; } = 15;
+
+    /// <summary>Ban duration (minutes) after the threshold is reached.</summary>
+    public int IpBanDurationMinutes { get; set; } = 60;
+
     /// <summary>Returns true if anonymous live-display access must be rejected at the current UTC time.</summary>
     public bool IsAuthRequired(DateTime nowUtc) =>
         RequireAuth || nowUtc >= RequireAuthEnforceAfterUtc;

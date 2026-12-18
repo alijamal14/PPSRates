@@ -16,10 +16,13 @@ public sealed class AuthController : ControllerBase
 {
     private const int MaxFailedAttempts = 5;
     private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(15);
+    private const string TurnstileActionLogin = "rates-login";
 
     private readonly IAuthRepository _authRepo;
     private readonly TotpService _totpService;
     private readonly IRevocationEpochTracker _epochTracker;
+    private readonly IIpBanService _ipBanService;
+    private readonly ICloudflareTurnstileVerifier _turnstileVerifier;
     private readonly LiveDisplayOptions _options;
     private readonly IHostEnvironment _environment;
     private readonly TimeProvider _timeProvider;
@@ -28,6 +31,8 @@ public sealed class AuthController : ControllerBase
         IAuthRepository authRepo,
         TotpService totpService,
         IRevocationEpochTracker epochTracker,
+        IIpBanService ipBanService,
+        ICloudflareTurnstileVerifier turnstileVerifier,
         IOptions<LiveDisplayOptions> options,
         IHostEnvironment environment,
         TimeProvider? timeProvider = null)
@@ -35,6 +40,8 @@ public sealed class AuthController : ControllerBase
         _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
         _totpService = totpService ?? throw new ArgumentNullException(nameof(totpService));
         _epochTracker = epochTracker ?? throw new ArgumentNullException(nameof(epochTracker));
+        _ipBanService = ipBanService ?? throw new ArgumentNullException(nameof(ipBanService));
+        _turnstileVerifier = turnstileVerifier ?? throw new ArgumentNullException(nameof(turnstileVerifier));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _environment = environment ?? throw new ArgumentNullException(nameof(environment));
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -53,11 +60,39 @@ public sealed class AuthController : ControllerBase
 
         var username = request.Username.Trim();
         var ip = AuthCookieHelper.GetClientIp(HttpContext);
+
+        var ban = await _ipBanService.GetStatusAsync(ip, cancellationToken);
+        if (ban.IsBanned)
+        {
+            var retrySeconds = Math.Max(1, (int)(ban.RetryAfter?.TotalSeconds ?? 60));
+            Response.Headers.RetryAfter = retrySeconds.ToString(CultureInfo.InvariantCulture);
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                ok = false,
+                code = "ip_banned",
+                retryAfterSeconds = retrySeconds,
+                error = $"Too many failed attempts from this network. Try again in {Math.Max(1, (int)Math.Ceiling(retrySeconds / 60.0))} minute(s)."
+            });
+        }
+
+        if (!await _turnstileVerifier.VerifyAsync(request.TurnstileToken, ip, TurnstileActionLogin, cancellationToken))
+        {
+            await _ipBanService.RecordFailedAttemptAsync(ip, "turnstile_failed", cancellationToken);
+            await _authRepo.WriteAuditAsync(null, username, "LOGIN_FAILED", "USER", username, null, "{\"reason\":\"turnstile_failed\"}", ip, null, cancellationToken);
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                ok = false,
+                code = "turnstile_failed",
+                error = "Security verification failed. Please try again."
+            });
+        }
+
         var user = await _authRepo.GetUserByUsernameAsync(username, cancellationToken);
         var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
         if (user is null || user.Status != 1)
         {
+            await _ipBanService.RecordFailedAttemptAsync(ip, "unknown_or_disabled", cancellationToken);
             await _authRepo.WriteAuditAsync(null, username, "LOGIN_FAILED", "USER", username, null, "{\"reason\":\"unknown_or_disabled\"}", ip, null, cancellationToken);
             return Unauthorized(new { ok = false, error = "Invalid username or password." });
         }
@@ -77,6 +112,7 @@ public sealed class AuthController : ControllerBase
             var nextFailed = user.FailedLoginCount + 1;
             DateTime? lockoutUntil = nextFailed >= MaxFailedAttempts ? nowUtc.Add(LockoutDuration) : null;
             await _authRepo.RecordLoginFailureAsync(user.LoginGuid, nextFailed, lockoutUntil, cancellationToken);
+            await _ipBanService.RecordFailedAttemptAsync(ip, "bad_password", cancellationToken);
             await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "LOGIN_FAILED", "USER", user.LoginGuid.ToString(), null, "{\"reason\":\"bad_password\"}", ip, null, cancellationToken);
             return Unauthorized(new { ok = false, error = "Invalid username or password." });
         }
@@ -91,12 +127,14 @@ public sealed class AuthController : ControllerBase
                     return Unauthorized(new { ok = false, totpRequired = true, error = "Enter your 6-digit authenticator code." });
                 }
 
+                await _ipBanService.RecordFailedAttemptAsync(ip, "bad_totp", cancellationToken);
                 await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "LOGIN_FAILED", "USER", user.LoginGuid.ToString(), null, "{\"reason\":\"bad_totp\"}", ip, null, cancellationToken);
                 return Unauthorized(new { ok = false, totpRequired = true, error = "Invalid authenticator code." });
             }
         }
 
         await _authRepo.ResetLoginFailuresAndTouchAsync(user.LoginGuid, cancellationToken);
+        await _ipBanService.ClearFailuresAsync(ip, cancellationToken);
 
         var sessionToken = PasswordHasher.GenerateOpaqueToken(32);
         var tokenHash = PasswordHasher.HashOpaqueToken(sessionToken);

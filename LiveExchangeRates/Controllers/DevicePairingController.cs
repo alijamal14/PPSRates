@@ -13,8 +13,12 @@ namespace LiveExchangeRates.Controllers;
 [Produces("application/json")]
 public sealed class DevicePairingController : ControllerBase
 {
+    private const string TurnstileActionPair = "rates-pair";
+
     private readonly IAuthRepository _authRepo;
     private readonly IRevocationEpochTracker _epochTracker;
+    private readonly IIpBanService _ipBanService;
+    private readonly ICloudflareTurnstileVerifier _turnstileVerifier;
     private readonly LiveDisplayOptions _options;
     private readonly IHostEnvironment _environment;
     private readonly TimeProvider _timeProvider;
@@ -22,12 +26,16 @@ public sealed class DevicePairingController : ControllerBase
     public DevicePairingController(
         IAuthRepository authRepo,
         IRevocationEpochTracker epochTracker,
+        IIpBanService ipBanService,
+        ICloudflareTurnstileVerifier turnstileVerifier,
         IOptions<LiveDisplayOptions> options,
         IHostEnvironment environment,
         TimeProvider? timeProvider = null)
     {
         _authRepo = authRepo ?? throw new ArgumentNullException(nameof(authRepo));
         _epochTracker = epochTracker ?? throw new ArgumentNullException(nameof(epochTracker));
+        _ipBanService = ipBanService ?? throw new ArgumentNullException(nameof(ipBanService));
+        _turnstileVerifier = turnstileVerifier ?? throw new ArgumentNullException(nameof(turnstileVerifier));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _environment = environment ?? throw new ArgumentNullException(nameof(environment));
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -38,6 +46,33 @@ public sealed class DevicePairingController : ControllerBase
     public async Task<IActionResult> StartPairing([FromBody] StartPairingRequest? request, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
+        var ip = AuthCookieHelper.GetClientIp(HttpContext);
+
+        var ban = await _ipBanService.GetStatusAsync(ip, cancellationToken);
+        if (ban.IsBanned)
+        {
+            var retrySeconds = Math.Max(1, (int)(ban.RetryAfter?.TotalSeconds ?? 60));
+            Response.Headers.RetryAfter = retrySeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                ok = false,
+                code = "ip_banned",
+                retryAfterSeconds = retrySeconds,
+                error = $"Too many failed attempts from this network. Try again in {Math.Max(1, (int)Math.Ceiling(retrySeconds / 60.0))} minute(s)."
+            });
+        }
+
+        if (!await _turnstileVerifier.VerifyAsync(request?.TurnstileToken, ip, TurnstileActionPair, cancellationToken))
+        {
+            await _ipBanService.RecordFailedAttemptAsync(ip, "turnstile_failed", cancellationToken);
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                ok = false,
+                code = "turnstile_failed",
+                error = "Security verification failed. Please try again."
+            });
+        }
+
         var expiresAtUtc = _timeProvider.GetUtcNow().UtcDateTime.AddMinutes(10);
         var (pairingId, code, exp) = await _authRepo.StartDevicePairingAsync(
             request?.RequestedName,
@@ -45,6 +80,7 @@ public sealed class DevicePairingController : ControllerBase
             expiresAtUtc,
             cancellationToken);
 
+        await _ipBanService.ClearFailuresAsync(ip, cancellationToken);
         return Ok(new { ok = true, pairingId, code, expiresAtUtc = exp });
     }
 

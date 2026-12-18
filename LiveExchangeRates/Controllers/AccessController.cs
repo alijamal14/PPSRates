@@ -18,6 +18,7 @@ public sealed class AccessController(
     IAuthRepository auth,
     IRevocationEpochTracker epoch,
     TotpService totp,
+    IIpBanService ipBan,
     IOptions<LiveDisplayOptions>? options = null) : ControllerBase
 {
     private readonly LiveDisplayOptions _options = options?.Value ?? new LiveDisplayOptions();
@@ -396,6 +397,9 @@ SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND
         await reader.NextResultAsync(ct); int failedLogins24h = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
         await reader.NextResultAsync(ct); int limitEvents24h = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
 
+        var ipBans = await ipBan.ListAsync(ct);
+        var activeIpBans = ipBans.Count(b => b.IsBanned);
+
         return Ok(new
         {
             summary = new
@@ -405,10 +409,51 @@ SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND
                 usersWith2FA,
                 totalActiveUsers,
                 failedLogins24h,
-                limitEvents24h
+                limitEvents24h,
+                activeIpBans
             },
-            activeSessions
+            activeSessions,
+            ipBans
         });
+    }
+
+    [HttpGet("ip-bans")]
+    public async Task<IActionResult> ListIpBans(CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Auditor))
+            return denied!;
+
+        var bans = await ipBan.ListAsync(ct);
+        return Ok(new { ok = true, bans });
+    }
+
+    [HttpDelete("ip-bans/{*ip}")]
+    public async Task<IActionResult> ClearIpBan(string ip, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+
+        if (string.IsNullOrWhiteSpace(ip))
+            return BadRequest(new { ok = false, error = "IP address is required." });
+
+        var clientIp = ip.Trim();
+        if (!System.Net.IPAddress.TryParse(clientIp, out var parsed))
+            return BadRequest(new { ok = false, error = "Invalid IP address." });
+
+        clientIp = parsed.ToString();
+        await ipBan.ClearFailuresAsync(clientIp, ct);
+        await auth.WriteAuditAsync(
+            actor.LoginGuid,
+            actor.Username,
+            "IP_BAN_CLEARED",
+            "IP",
+            clientIp,
+            null,
+            null,
+            AuthCookieHelper.GetClientIp(HttpContext),
+            null,
+            ct);
+        return Ok(new { ok = true, ip = clientIp });
     }
 
     async Task<IActionResult> Mutate(PpsPrincipal actor, string action, Guid? user, int role, string sql, object detail, CancellationToken ct, params (string, object)[] args)

@@ -1,3 +1,4 @@
+using System.Net;
 using LiveExchangeRates.Models.Auth;
 using Microsoft.Extensions.Primitives;
 
@@ -67,10 +68,32 @@ public static class AuthCookieHelper
 
     public static string GetClientIp(HttpContext context)
     {
+        // Pages Worker → live-rates sets X-Forwarded-For to the browser IP.
+        // UseForwardedHeaders (trusted loopback / cloudflared) applies that to RemoteIpAddress.
+        // Do NOT prefer CF-Connecting-IP first: on the tunnel origin that header is the
+        // Worker/edge address, which would collapse every client into one ban bucket.
+        var remote = context.Connection.RemoteIpAddress;
+        if (remote is not null && !IPAddress.IsLoopback(remote))
+            return NormalizeIp(remote);
+
+        var forwarded = context.Request.Headers["X-Forwarded-For"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(forwarded))
+        {
+            var first = forwarded.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(first))
+                return first;
+        }
+
         var cfIp = context.Request.Headers["CF-Connecting-IP"].FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(cfIp)) return cfIp.Trim();
-        return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        if (!string.IsNullOrWhiteSpace(cfIp))
+            return cfIp.Trim();
+
+        return remote is null ? "unknown" : NormalizeIp(remote);
     }
+
+    private static string NormalizeIp(IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString() : address.ToString();
 
     public static string FormatRowVersionETag(byte[] rowVersion) =>
         $"\"rv-{Convert.ToBase64String(rowVersion)}\"";
