@@ -1412,7 +1412,7 @@ DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
     {
         if (request.Id.HasValue && request.Id.Value > 0)
         {
-            return new CreateBranchResult(409, "BRANCH_EDIT_LOCKED", "Renaming existing branches or changing their primary zone is locked in this release.");
+            return new CreateBranchResult(409, "BRANCH_EDIT_LOCKED", "Existing branches cannot be edited here. To move a branch to another zone, use Change zone (PUT /admin/locations/{id}/zones with expectedZoneId).");
         }
 
         if (!request.PrimaryZoneId.HasValue || request.PrimaryZoneId.Value <= 0)

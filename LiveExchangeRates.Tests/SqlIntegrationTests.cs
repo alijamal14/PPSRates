@@ -326,6 +326,8 @@ END");
         // Renaming or re-zoning an existing branch through create stays locked
         var lockedEdit = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(branchId, "Lahore Renamed", "PCE", 4, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, lockedEdit.StatusCode);
+        Assert.Equal("BRANCH_EDIT_LOCKED", lockedEdit.Code);
+        Assert.Contains("Change zone", lockedEdit.Message);
 
         // A branch can never be unlinked from its zone
         var remove = await _repo.RemoveLocationZoneSafelyAsync(branchId, 1, _superAdminId, "SPCE_SUPER", "127.0.0.1");
