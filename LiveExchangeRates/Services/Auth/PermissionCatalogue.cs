@@ -71,40 +71,24 @@ public static class PermissionCatalogue
                 new("display.announcements", "global", "Global, all zones & branches")
             ]),
         new(
-            RoleNames.TreasuryAdmin,
-            "Global pricing, TV pairing/monitoring, Display Studio read-only inspection, and activity logs. Cannot publish Display Studio changes or open Administration pages without another role.",
+            RoleNames.Admin,
+            "Changes rates and margins for all zones and views the activity log. Cannot pair TVs, publish Display Studio changes, or open Administration pages.",
             ["Activity log", "My security"],
             [
                 new("pricing.read", "global", "All zones"),
                 new("pricing.write", "global", "All zones"),
-                new("devices.read", "global", "All branches & zones"),
-                new("devices.pair", "global", "All branches & zones"),
-                new("devices.revoke", "global", "All branches & zones"),
+                new("devices.read", "none", "Not granted"),
+                new("devices.pair", "none", "Not granted"),
+                new("devices.revoke", "none", "Not granted"),
                 new("display.read", "global", "Read-only across scopes"),
-                new("display.draft", "none", "Not granted", "Requires DisplayEditor, scoped ZoneManager, or a custom display grant"),
-                new("display.publish", "none", "Not granted", "TreasuryAdmin alone cannot publish layouts"),
-                new("display.restore", "none", "Not granted", "Restore requires applicable publish rights"),
-                new("display.announcements", "none", "Not granted", "Requires DisplayEditor, scoped ZoneManager, or display.announcements grant")
+                new("display.draft", "none", "Not granted"),
+                new("display.publish", "none", "Not granted"),
+                new("display.restore", "none", "Not granted"),
+                new("display.announcements", "none", "Not granted")
             ]),
         new(
-            RoleNames.ZoneManager,
-            "Scoped pricing, device management, and Display Studio editing for assigned zones or branches. Branch-only assignment does not grant pricing writes for linked zones.",
-            ["My security"],
-            [
-                new("pricing.read", "explicit_zone", "Explicitly assigned zones (or ALL)", "Branch-only assignment does not grant pricing access for linked zones"),
-                new("pricing.write", "explicit_zone", "Explicitly assigned zones (or ALL)", "Branch-only assignment does not confer pricing writes for linked zones"),
-                new("devices.read", "zone_or_branch", "Assigned branches & zones"),
-                new("devices.pair", "zone_or_branch", "Assigned branches & zones"),
-                new("devices.revoke", "zone_or_branch", "Assigned branches & zones"),
-                new("display.read", "zone_or_branch", "Assigned scopes + GLOBAL:0 inheritance"),
-                new("display.draft", "zone_or_branch", "Assigned zones or branches only", "Cannot edit GLOBAL:0"),
-                new("display.publish", "zone_or_branch", "Assigned zones or branches only", "Cannot publish GLOBAL:0"),
-                new("display.restore", "zone_or_branch", "Assigned zones or branches only", "Requires publish rights on the target scope"),
-                new("display.announcements", "zone_or_branch", "Assigned zones or branches only", "Cannot publish GLOBAL:0")
-            ]),
-        new(
-            RoleNames.DisplayEditor,
-            "Global Display Studio design, draft, publish, restore, and announcement management across all scopes. Cannot manage pricing, TV pairing, or Administration pages.",
+            RoleNames.Individual,
+            "Separate user who views the live display feed of one assigned branch. Cannot change rates, TVs, or display settings.",
             ["My security"],
             [
                 new("pricing.read", "none", "Not granted"),
@@ -112,39 +96,7 @@ public static class PermissionCatalogue
                 new("devices.read", "none", "Not granted"),
                 new("devices.pair", "none", "Not granted"),
                 new("devices.revoke", "none", "Not granted"),
-                new("display.read", "global", "Global, all zones & branches"),
-                new("display.draft", "global", "Global, all zones & branches"),
-                new("display.publish", "global", "Global, all zones & branches"),
-                new("display.restore", "global", "Global, all zones & branches"),
-                new("display.announcements", "global", "Global, all zones & branches")
-            ]),
-        new(
-            RoleNames.BranchStaff,
-            "Operational live rates viewing only. BranchStaff alone cannot pair TVs, edit pricing, open Display Studio, or open Administration pages.",
-            ["My security"],
-            [
-                new("pricing.read", "none", "Not granted", "Views live rates feed only; pricing settings require pricing.read or Treasury/Zone role"),
-                new("pricing.write", "none", "Not granted"),
-                new("devices.read", "none", "Not granted", "BranchStaff alone cannot open TV devices"),
-                new("devices.pair", "none", "Not granted", "BranchStaff alone cannot pair TVs"),
-                new("devices.revoke", "none", "Not granted"),
-                new("display.read", "none", "Not granted"),
-                new("display.draft", "none", "Not granted"),
-                new("display.publish", "none", "Not granted"),
-                new("display.restore", "none", "Not granted"),
-                new("display.announcements", "none", "Not granted")
-            ]),
-        new(
-            RoleNames.Auditor,
-            "Read-only oversight across user directory, permission catalogue, branches, zones, pricing, devices, Display Studio, and activity logs. Cannot perform any writes.",
-            ["Users (read-only)", "Permissions", "Branches (read-only)", "Zones (View)", "Activity log", "My security"],
-            [
-                new("pricing.read", "global", "Read-only across all zones"),
-                new("pricing.write", "none", "Not granted"),
-                new("devices.read", "global", "Read-only across all devices"),
-                new("devices.pair", "none", "Not granted"),
-                new("devices.revoke", "none", "Not granted"),
-                new("display.read", "global", "Read-only across all display scopes"),
+                new("display.read", "none", "Not granted", "Sees only the live feed of the assigned branch"),
                 new("display.draft", "none", "Not granted"),
                 new("display.publish", "none", "Not granted"),
                 new("display.restore", "none", "Not granted"),
@@ -172,7 +124,7 @@ public static class PermissionCatalogue
 
         var normalized = scopeType.Trim().ToUpperInvariant();
         var hasAnyDisplayRead = p.Has("display.read")
-            || p.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.ZoneManager, RoleNames.Auditor);
+            || p.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin);
         if (!hasAnyDisplayRead)
         {
             return false;
@@ -183,7 +135,7 @@ public static class PermissionCatalogue
             return true; // GLOBAL:0 is the base inheritance layer for all authorized display readers
         }
 
-        if (p.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor) || p.HasGlobalScope)
+        if (p.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin) || p.HasGlobalScope)
         {
             return true;
         }
@@ -207,7 +159,7 @@ public static class PermissionCatalogue
         }
 
         var normalized = scopeType.Trim().ToUpperInvariant();
-        if (p.IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor))
+        if (p.IsInRole(RoleNames.SuperAdmin))
         {
             return true;
         }
@@ -217,11 +169,6 @@ public static class PermissionCatalogue
             return true;
         }
 
-        if (p.IsInRole(RoleNames.ZoneManager))
-        {
-            return (normalized == "ZONE" && (p.HasGlobalScope || p.HasExplicitZone(scopeId)))
-                || (normalized == "LOCATION" && (p.HasGlobalScope || p.AllowedLocationIds.Contains(scopeId)));
-        }
 
         return false;
     }

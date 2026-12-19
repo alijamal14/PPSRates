@@ -107,7 +107,7 @@ ALTER ROLE pps_write_role ADD MEMBER [{_appUserName}];");
 
         // Seed SuperAdmin + Operator via SqlAuthRepository / SQL
         _superAdminId = await SeedUserAsync("SPCE_SUPER", "Super Admin", [RoleNames.SuperAdmin], [new("ALL", null, null)], null);
-        _operatorId = await SeedUserAsync("OP_ALICE", "Alice Operator", [RoleNames.ZoneManager], [new("ZONE", 1, null)], 1);
+        _operatorId = await SeedUserAsync("OP_ALICE", "Alice Operator", [RoleNames.Admin], [new("ZONE", 1, null)], 1);
     }
 
     public async Task DisposeAsync()
@@ -142,7 +142,7 @@ END");
         }
 
         // Seed disposable user with session, limit in GLOBAL:999, custom role grant, and prior audit log
-        var tempUserId = await SeedUserAsync("TEMP_DEL", "Temp Delete", [RoleNames.Auditor], [new("ALL", null, null)], null);
+        var tempUserId = await SeedUserAsync("TEMP_DEL", "Temp Delete", [RoleNames.Admin], [new("ALL", null, null)], null);
         await _repo.SetUserSessionLimitAuditedAsync(tempUserId, 2, "evict_oldest", _superAdminId, "SPCE_SUPER", "127.0.0.1");
         await _repo.SetUserSessionLimitAuditedAsync(_operatorId, 3, "block_new", _superAdminId, "SPCE_SUPER", "127.0.0.1");
         await _repo.CreateSessionAsync(tempUserId, new byte[32], "csrf-temp", Guid.NewGuid(), DateTime.UtcNow.AddHours(1), DateTime.UtcNow.AddHours(4), "127.0.0.1", "TestUA");
@@ -186,14 +186,14 @@ END");
         // 1. Parallel UpdateUserAccessAsync with same ETag -> 1 succeeds (200), 1 fails (412)
         var t1 = _repo.UpdateUserAccessAsync(
             _operatorId,
-            new UpdateUserAccessRequest([RoleNames.ZoneManager], [new("ZONE", 1, null), new("ZONE", 2, null)], 1, []),
+            new UpdateUserAccessRequest([RoleNames.Admin], [new("ZONE", 1, null), new("ZONE", 2, null)], 1, []),
             snap!.AccessEtag,
             _superAdminId,
             "SPCE_SUPER",
             "127.0.0.1");
         var t2 = _repo.UpdateUserAccessAsync(
             _operatorId,
-            new UpdateUserAccessRequest([RoleNames.Auditor], [new("ALL", null, null)], null, []),
+            new UpdateUserAccessRequest([RoleNames.Admin], [new("ALL", null, null)], null, []),
             snap.AccessEtag,
             _superAdminId,
             "SPCE_SUPER",
@@ -206,7 +206,7 @@ END");
         var fresh = await _repo.GetUserAccessSnapshotAsync(_operatorId);
         var accTask = _repo.UpdateUserAccessAsync(
             _operatorId,
-            new UpdateUserAccessRequest([RoleNames.TreasuryAdmin], [new("ALL", null, null)], null, []),
+            new UpdateUserAccessRequest([RoleNames.Individual], [new("LOCATION", null, 1)], 1, []),
             fresh!.AccessEtag,
             _superAdminId,
             "SPCE_SUPER",
@@ -236,7 +236,7 @@ END");
         Assert.Equal(afterAccess.BuiltInRoles, profSave.Snapshot.BuiltInRoles);
 
         // 4. Parallel session limits for two different users do not overwrite each other in GLOBAL:999
-        var u2 = await SeedUserAsync("OP_BOB", "Bob", [RoleNames.BranchStaff], [new("LOCATION", null, 1)], 1);
+        var u2 = await SeedUserAsync("OP_BOB", "Bob", [RoleNames.Individual], [new("LOCATION", null, 1)], 1);
         await Task.WhenAll(
             _repo.SetUserSessionLimitAuditedAsync(_operatorId, 4, "evict_oldest", _superAdminId, "SPCE_SUPER", "127.0.0.1"),
             _repo.SetUserSessionLimitAuditedAsync(u2, 2, "block_new", _superAdminId, "SPCE_SUPER", "127.0.0.1"));
@@ -335,93 +335,80 @@ END");
         Assert.Equal("BRANCH_ZONE_REQUIRED", remove.Code);
 
         // A second zone is refused without an expected current zone (no implicit second link)
-        var addSecond = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var addSecond = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, addSecond.StatusCode);
         Assert.Equal("EXPECTED_ZONE_REQUIRED", addSecond.Code);
 
-        // The zone's display type must match a supplied display type
-        var wrongType = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "CUSTOMER-DISPLAY", 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(400, wrongType.StatusCode);
-        Assert.Equal("INVALID_ZONE_TYPE", wrongType.Code);
+        // An unknown zone is refused
+        var unknown = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(999, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(400, unknown.StatusCode);
+        Assert.Equal("INVALID_ZONE", unknown.Code);
 
         // Same zone is a harmless no-op, but a stale expected zone is still rejected
-        var sameZone = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(1, null, null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var sameZone = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(1, null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, sameZone.StatusCode);
         Assert.True(sameZone.NoOp);
-        var staleSame = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(1, null, 99), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var staleSame = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(1, 99), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, staleSame.StatusCode);
 
         // Change zone with the correct expected zone
-        var change = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var change = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, change.StatusCode);
         var afterChange = (await _repo.GetLocationsAsync()).Single(l => l.Id == branchId);
         Assert.Equal(2, afterChange.PrimaryZoneId);
         Assert.Single(afterChange.Zones);
         Assert.Equal(2, afterChange.Zones[0].ZoneId);
-        Assert.Equal("LOCATION-DISPLAY", afterChange.Zones[0].DisplayType);
 
         // Changing again with the previous zone is stale
-        var staleChange = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, null, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var staleChange = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, staleChange.StatusCode);
         Assert.Equal("STALE_BRANCH_LINK", staleChange.Code);
     }
 
     [Fact]
-    public async Task BranchLinks_ChangeZoneMovesTvs_AndBlocksDisplayTypeChangeWhileTvsExist()
+    public async Task BranchLinks_ChangeZoneMovesActiveAndRevokedTvs()
     {
         var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Karachi Clifton", "PCE", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, created.StatusCode);
         var branchId = created.Location!.Id;
 
         var pairing = await _repo.StartDevicePairingAsync("Counter TV", null, DateTime.UtcNow.AddMinutes(10));
-        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 1, "CUSTOMER-DISPLAY", "Counter TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
+        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 1, "Counter TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
         Assert.True(approved.Ok);
         var deviceId = approved.Device!.DeviceId;
 
-        // Active TV on a CUSTOMER-DISPLAY zone: switching to a LOCATION-DISPLAY zone is refused
-        var typeBlocked = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(409, typeBlocked.StatusCode);
-        Assert.Equal("DISPLAY_TYPE_CHANGE_BLOCKED", typeBlocked.Code);
+        // Pairing to a zone that is not the branch's zone is refused
+        var pairing2 = await _repo.StartDevicePairingAsync("Wrong zone TV", null, DateTime.UtcNow.AddMinutes(10));
+        var wrongZone = await _repo.ApprovePairingAsync(pairing2.PairingId, new ApprovePairingRequest(branchId, 2, "Wrong zone TV", null), _superAdminId, "SPCE_SUPER", "tok2", new byte[32], "127.0.0.1");
+        Assert.False(wrongZone.Ok);
 
-        // Switching to another CUSTOMER-DISPLAY zone is allowed, and the TV follows the branch
-        var sameType = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(4, "CUSTOMER-DISPLAY", 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(200, sameType.StatusCode);
-
-        await using (var db = new SqlConnection(_adminConnStr))
+        async Task<int> DeviceZoneAsync()
         {
+            await using var db = new SqlConnection(_adminConnStr);
             await db.OpenAsync();
-            await using var cmd = new SqlCommand("SELECT ZoneId, DisplayType FROM auth.Devices WHERE DeviceId = @Id;", db);
+            await using var cmd = new SqlCommand("SELECT ZoneId FROM auth.Devices WHERE DeviceId = @Id;", db);
             cmd.Parameters.AddWithValue("@Id", deviceId);
-            await using var reader = await cmd.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.Equal(4, reader.GetInt32(0));
-            Assert.Equal("CUSTOMER-DISPLAY", reader.GetString(1).Trim());
+            return Convert.ToInt32(await cmd.ExecuteScalarAsync());
         }
 
-        // A revoked TV still pins the branch's display type
+        // Any zone change is allowed and the TV follows its branch
+        var toKarachi = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, toKarachi.StatusCode);
+        Assert.Equal(2, await DeviceZoneAsync());
+
+        // A revoked TV follows too
         var (revoked, _) = await _repo.RevokeDeviceAsync(deviceId, _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.True(revoked);
-        var revokedBlocked = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null, 4), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(409, revokedBlocked.StatusCode);
-        Assert.Equal("DISPLAY_TYPE_CHANGE_BLOCKED", revokedBlocked.Code);
+        var toLahore = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(4, 2), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, toLahore.StatusCode);
+        Assert.Equal(4, await DeviceZoneAsync());
     }
 
     [Fact]
-    public async Task Migration013_CollapsesExtraLinks_MovesTvs_AndAudits()
+    public async Task Migration014_DropsDisplayType_KeepsThreeRoles_AndAudits()
     {
-        var deviceId = Guid.NewGuid();
         await using var db = new SqlConnection(_adminConnStr);
         await db.OpenAsync();
-
-        // Recreate pre-013 data: branch 1 has a second (LOCATION-DISPLAY) link with a TV on it.
-        await ExecAsync(db, "ALTER TABLE dbo.LocationZones DROP CONSTRAINT UQ_LocationZones_Location;");
-        await ExecAsync(db, "INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (1, 2, N'LOCATION-DISPLAY');");
-        await ExecAsync(db, $@"
-INSERT INTO auth.Devices (DeviceId, Name, LocationId, ZoneId, DisplayType, TokenHash, Status)
-VALUES ('{deviceId}', N'Counter TV', 1, 2, N'LOCATION-DISPLAY', CRYPT_GEN_RANDOM(32), N'ACTIVE');");
-
-        var migration = await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "013_one_zone_per_branch.sql"));
-        await ExecBatchesAsync(db, migration);
 
         async Task<int> CountAsync(string sql)
         {
@@ -429,30 +416,60 @@ VALUES ('{deviceId}', N'Counter TV', 1, 2, N'LOCATION-DISPLAY', CRYPT_GEN_RANDOM
             return Convert.ToInt32(await cmd.ExecuteScalarAsync());
         }
 
-        // Only the primary link remains, and the one-link rule is back
-        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM dbo.LocationZones WHERE LocationId = 1;"));
-        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM dbo.LocationZones WHERE LocationId = 1 AND ZoneId = 1;"));
-        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.key_constraints WHERE name = N'UQ_LocationZones_Location';"));
+        // After the suite's migrations: no DisplayType anywhere, the branch link points at the zone, three roles.
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE name = N'DisplayType';"));
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.sql_modules WHERE definition LIKE N'%DisplayType%';"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'dbo.LocationZones') AND referenced_object_id = OBJECT_ID(N'dbo.Zones');"));
+        Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles WHERE RoleName IN (N'SuperAdmin', N'Admin', N'Individual');"));
+        Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles;"));
 
-        // The TV moved to the primary zone and its display type
-        Assert.Equal(1, await CountAsync($"SELECT COUNT(1) FROM auth.Devices WHERE DeviceId = '{deviceId}' AND ZoneId = 1 AND DisplayType = N'CUSTOMER-DISPLAY';"));
+        // Recreate pre-014 state: display-type columns, the composite FK and a removed role with an assignment.
+        // Each statement runs alone: a batch cannot use a column it adds.
+        foreach (var sql in new[]
+        {
+            "ALTER TABLE dbo.Zones ADD DisplayType NVARCHAR(100) NOT NULL CONSTRAINT DF_Zones_DisplayType_Test DEFAULT N'CUSTOMER-DISPLAY';",
+            "ALTER TABLE dbo.Zones ADD CONSTRAINT UQ_Zones_ZoneID_DisplayType UNIQUE (ZoneID, DisplayType);",
+            "ALTER TABLE dbo.LocationZones ADD DisplayType NVARCHAR(100) NOT NULL CONSTRAINT DF_LocationZones_DisplayType_Test DEFAULT N'CUSTOMER-DISPLAY';",
+            "ALTER TABLE dbo.LocationZones DROP CONSTRAINT FK_LocationZones_Zones;",
+            "ALTER TABLE dbo.LocationZones ADD CONSTRAINT FK_LocationZones_Zones FOREIGN KEY (ZoneId, DisplayType) REFERENCES dbo.Zones(ZoneID, DisplayType);",
+            "ALTER TABLE auth.Devices ADD DisplayType NVARCHAR(100) NULL;",
+            "ALTER TABLE auth.DevicePairings ADD DisplayType NVARCHAR(100) NULL;",
+            "INSERT INTO auth.Roles (RoleName, Description) VALUES (N'TreasuryAdmin', N'old');"
+        })
+        {
+            await ExecAsync(db, sql);
+        }
+        await ExecAsync(db, $@"
+INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{_operatorId}', RoleId FROM auth.Roles WHERE RoleName = N'TreasuryAdmin';");
 
-        // Both changes are audited with before/after state
+        var migration = await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "014_drop_display_type_and_unused_roles.sql"));
+        await ExecBatchesAsync(db, migration);
+
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE name = N'DisplayType';"));
+        Assert.Equal(1, await CountAsync(@"
+SELECT COUNT(1) FROM sys.foreign_keys AS FK
+WHERE FK.parent_object_id = OBJECT_ID(N'dbo.LocationZones') AND FK.referenced_object_id = OBJECT_ID(N'dbo.Zones')
+  AND (SELECT COUNT(1) FROM sys.foreign_key_columns AS C WHERE C.constraint_object_id = FK.object_id) = 1;"));
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM auth.Roles WHERE RoleName = N'TreasuryAdmin';"));
+        Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles;"));
+
+        // The operator keeps the Admin role and the removed assignment is audited.
+        Assert.Equal(1, await CountAsync($@"
+SELECT COUNT(1) FROM auth.UserRoles AS UR JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
+WHERE UR.LoginGUID = '{_operatorId}' AND R.RoleName = N'Admin';"));
         Assert.Equal(1, await CountAsync($@"
 SELECT COUNT(1) FROM audit.ChangeLog
-WHERE Action = N'DEVICE_ZONE_MOVED' AND EntityType = N'DEVICE' AND EntityId = '{deviceId}'
-  AND CorrelationId = N'013_one_zone_per_branch'
-  AND JSON_VALUE(BeforeJson, '$.zoneId') = '2' AND JSON_VALUE(AfterJson, '$.zoneId') = '1';"));
-        Assert.Equal(1, await CountAsync(@"
-SELECT COUNT(1) FROM audit.ChangeLog
-WHERE Action = N'LOCATION_ZONE_REMOVED' AND EntityType = N'LOCATION' AND EntityId = N'1'
-  AND CorrelationId = N'013_one_zone_per_branch'
-  AND JSON_VALUE(BeforeJson, '$.zoneId') = '2';"));
+WHERE Action = N'USER_ROLE_REMOVED' AND EntityId = '{_operatorId}'
+  AND CorrelationId = N'014_drop_display_type_and_unused_roles'
+  AND JSON_VALUE(BeforeJson, '$.role') = N'TreasuryAdmin';"));
 
-        // Re-running changes nothing and writes no new audit rows
-        var before = await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'013_one_zone_per_branch';");
+        // Live rates now always use the full currency list: the procedure has a single symbol list.
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.GetLiveRatesByZoneid') AND definition LIKE N'%''NZD''%' AND definition NOT LIKE N'%CUSTOMER-DISPLAY%';"));
+
+        // Re-running changes nothing and writes no new user or role audit rows
+        var before = await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'014_drop_display_type_and_unused_roles';");
         await ExecBatchesAsync(db, migration);
-        Assert.Equal(before, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'013_one_zone_per_branch';"));
+        Assert.Equal(before, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'014_drop_display_type_and_unused_roles';"));
     }
 
     [Fact]
@@ -483,7 +500,7 @@ WHERE Action = N'LOCATION_ZONE_REMOVED' AND EntityType = N'LOCATION' AND EntityI
     {
         // Create zone cloning defaults from zone #1
         var created = await _repo.CreateZoneAsync(
-            new CreateZoneRequest("PCE-CUSTOMER-DISPLAY-ISLAMABAD-ZONE", "CUSTOMER-DISPLAY", 1, CopyFromZoneId: 1),
+            new CreateZoneRequest("PCE-CUSTOMER-DISPLAY-ISLAMABAD-ZONE", 1, CopyFromZoneId: 1),
             _superAdminId,
             "SPCE_SUPER",
             "127.0.0.1");
@@ -491,42 +508,32 @@ WHERE Action = N'LOCATION_ZONE_REMOVED' AND EntityType = N'LOCATION' AND EntityI
         Assert.NotNull(created.Zone);
         var newId = created.Zone!.ZoneId;
         Assert.Equal("PCE-CUSTOMER-DISPLAY-ISLAMABAD-ZONE", created.Zone.ZoneName);
-        Assert.Equal("CUSTOMER-DISPLAY", created.Zone.DisplayType);
         Assert.Equal(1, created.Zone.Status);
 
         // Duplicate name rejected (409 DUPLICATE_ZONE)
         var dup = await _repo.CreateZoneAsync(
-            new CreateZoneRequest("pce-customer-display-islamabad-zone", "LOCATION-DISPLAY", 1, null),
+            new CreateZoneRequest("pce-customer-display-islamabad-zone", 1, null),
             _superAdminId,
             "SPCE_SUPER",
             "127.0.0.1");
         Assert.Equal(409, dup.StatusCode);
         Assert.Equal("DUPLICATE_ZONE", dup.Code);
 
-        // Update unlinked zone: rename + switch DisplayType + disable -> 200
+        // Update unlinked zone: rename + disable -> 200
         var updated = await _repo.UpdateZoneAsync(
             newId,
-            new UpdateZoneRequest("PCE-LOCATION-DISPLAY-ISLAMABAD-HUB", "LOCATION-DISPLAY", 0),
+            new UpdateZoneRequest("PCE-LOCATION-DISPLAY-ISLAMABAD-HUB", 0),
             _superAdminId,
             "SPCE_SUPER",
             "127.0.0.1");
         Assert.Equal(200, updated.StatusCode);
         Assert.Equal("PCE-LOCATION-DISPLAY-ISLAMABAD-HUB", updated.Zone!.ZoneName);
-        Assert.Equal("LOCATION-DISPLAY", updated.Zone.DisplayType);
         Assert.Equal(0, updated.Zone.Status);
 
         var catalog = await _repo.GetZoneCatalogAsync();
         Assert.Contains(catalog, z => z.ZoneId == newId && z.ZoneName == "PCE-LOCATION-DISPLAY-ISLAMABAD-HUB" && z.Status == 0);
 
-        // Referenced zone (#1) cannot change DisplayType (409) or be deleted (409 ZONE_IN_USE)
-        var lockDt = await _repo.UpdateZoneAsync(
-            1,
-            new UpdateZoneRequest("PUNJAB", "LOCATION-DISPLAY", 1),
-            _superAdminId,
-            "SPCE_SUPER",
-            "127.0.0.1");
-        Assert.Equal(409, lockDt.StatusCode);
-        Assert.Equal("ZONE_DISPLAY_TYPE_LOCKED", lockDt.Code);
+        // Referenced zone (#1) cannot be deleted (409 ZONE_IN_USE)
 
         var inUseDel = await _repo.DeleteZoneAsync(1, null, _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, inUseDel.StatusCode);

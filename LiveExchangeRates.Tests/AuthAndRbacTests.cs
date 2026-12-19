@@ -33,14 +33,24 @@ public sealed class AuthAndRbacTests
     }
 
     [Fact]
-    public void LocationGrantDoesNotManageSiblingDevices()
+    public void OnlySuperAdminManagesDevices_AdminPricesAllZones_IndividualNeither()
     {
-        var p = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.ZoneManager},
+        var individual = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.Individual},
             AllowedLocationIds = new HashSet<int>{2}, AllowedZoneIds = new HashSet<int>{3},
             Scopes = [new("LOCATION",null,2)] };
-        Assert.True(p.CanManageDeviceLocation(2,3));
-        Assert.False(p.CanManageDeviceLocation(1,3));
-        Assert.False(p.CanManageZonePricing(3));
+        Assert.False(individual.CanManageDeviceLocation(2,3));
+        Assert.False(individual.CanManageZonePricing(3));
+        Assert.True(individual.CanViewZone(3));
+        Assert.False(individual.CanViewZone(4));
+
+        var admin = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.Admin} };
+        Assert.True(admin.CanManageZonePricing(3));
+        Assert.True(admin.CanManageZonePricing(99));
+        Assert.False(admin.CanManageDeviceLocation(2,3));
+        Assert.False(admin.CanEditDisplaySettings("ZONE",3));
+
+        var super = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.SuperAdmin} };
+        Assert.True(super.CanManageDeviceLocation(2,3));
     }
 
     private const string SampleRatesJson =
@@ -114,14 +124,14 @@ public sealed class AuthAndRbacTests
         Assert.IsType<UnauthorizedObjectResult>(await unauthCtrl.GetZoneDisplayRates(1, CancellationToken.None));
         Assert.Equal("private, no-store", unauthCtrl.Response.Headers.CacheControl.ToString());
 
-        // 2. Scoped ZoneManager (only zone 1) -> zone 1 OK + private no-store, zone 2 -> 404 (not 403)
+        // 2. Individual whose branch is in zone 1 -> zone 1 OK + private no-store, zone 2 -> 404 (not 403)
         var scopedCtx = new DefaultHttpContext();
         AuthCookieHelper.SetPrincipal(scopedCtx, new PpsPrincipal
         {
             IsDevice = false,
             LoginGuid = Guid.NewGuid(),
             Username = "punjab_mgr",
-            Roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { RoleNames.ZoneManager },
+            Roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { RoleNames.Individual },
             AllowedZoneIds = new HashSet<int> { 1 }
         });
         var scopedCtrl = new LiveDisplayController(store, opts, env, clock)
@@ -164,7 +174,7 @@ public sealed class AuthAndRbacTests
             IsDevice = false,
             LoginGuid = Guid.NewGuid(),
             Username = "punjab_mgr",
-            Roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { RoleNames.ZoneManager },
+            Grants = [new("pricing.read", "ZONE", 1), new("pricing.write", "ZONE", 1)],
             AllowedZoneIds = new HashSet<int> { 1 }
         });
 
@@ -175,8 +185,8 @@ public sealed class AuthAndRbacTests
 
         var validDoc = JsonSerializer.Deserialize<ZoneSettingsDocument>(flatSqlJson, ZoneSettingsJson.SerializerOptions)!;
 
-        // Zone 2 out of scope -> 404
-        Assert.IsType<NotFoundObjectResult>(await ctrl.UpdateZoneSettings(2, validDoc, CancellationToken.None));
+        // Zone 2 out of scope -> 403
+        Assert.IsType<ForbidResult>(await ctrl.UpdateZoneSettings(2, validDoc, CancellationToken.None));
 
         // Zone 1 in scope with stale If-Match -> 412
         var rvBytes = new byte[] { 0, 0, 0, 0, 0, 0, 0, 99 };
@@ -219,7 +229,7 @@ public sealed class AuthAndRbacTests
         Assert.Equal((2, 9), repo.ReadScope);
         Assert.IsType<UnauthorizedObjectResult>(await controller.Upsert(request, default));
         AuthCookieHelper.SetPrincipal(ctx, new PpsPrincipal {
-            Roles = new HashSet<string> { RoleNames.ZoneManager }, AllowedZoneIds = new HashSet<int> { 2 }
+            Grants = [new("display.read", "ZONE", 2), new("display.publish", "ZONE", 2)], AllowedZoneIds = new HashSet<int> { 2 }
         });
         Assert.Equal(403, Assert.IsType<StatusCodeResult>(await controller.Upsert(request with { ScopeId = 5 }, default)).StatusCode);
         Assert.Equal(428, Assert.IsType<ObjectResult>(await controller.Upsert(request, default)).StatusCode);
