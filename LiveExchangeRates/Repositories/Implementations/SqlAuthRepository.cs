@@ -736,8 +736,8 @@ WHERE P.PairingId = @PairingId;";
         cmd.CommandText = @"
 SELECT PairingId, Code, DeviceId, RequestedName, Status, LocationId, ZoneId, DisplayType, CreatedAtUtc, ExpiresAtUtc
 FROM auth.DevicePairings
-WHERE Status IN ('PENDING', 'APPROVED')
-  AND ExpiresAtUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME())
+WHERE (Status = 'PENDING' AND ExpiresAtUtc > SYSUTCDATETIME())
+   OR (Status = 'APPROVED' AND ExpiresAtUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME()))
 ORDER BY CreatedAtUtc DESC;";
         var list = new List<DevicePairingSummary>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
@@ -756,6 +756,32 @@ ORDER BY CreatedAtUtc DESC;";
                 DateTime.SpecifyKind(r.GetDateTime(9), DateTimeKind.Utc)));
         }
         return list;
+    }
+
+    public async Task<bool> RejectPairingAsync(
+        Guid pairingId,
+        Guid rejectedBy,
+        string rejectedByUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE auth.DevicePairings SET Status = 'REJECTED' WHERE PairingId = @PairingId AND Status = 'PENDING';";
+            AddGuidParam(cmd, "@PairingId", pairingId);
+            if (await cmd.ExecuteNonQueryAsync(cancellationToken) == 0)
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return false;
+            }
+        }
+
+        await InsertAuditAsync(conn, tx, rejectedBy, rejectedByUsername, "DEVICE_PAIRING_REJECTED", "DEVICE_PAIRING", pairingId.ToString(), null, null, ipAddress, null, cancellationToken);
+        await tx.CommitAsync(cancellationToken);
+        return true;
     }
 
     public async Task<(bool Ok, string? Error, DeviceSummary? Device)> ApprovePairingAsync(
