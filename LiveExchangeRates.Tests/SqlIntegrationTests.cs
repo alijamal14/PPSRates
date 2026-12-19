@@ -315,61 +315,93 @@ END");
     }
 
     [Fact]
-    public async Task BranchLinks_EnforcePrimaryLockExplicitReplaceAndDeviceProtection()
+    public async Task BranchLinks_OneZonePerBranch_ChangeZoneAndRemoveRules()
     {
-        // Create branch atomically inserts branch + primary link
         var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Lahore Mall", "PCE", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, created.StatusCode);
         var branchId = created.Location!.Id;
         Assert.Single(created.Location.Zones);
         Assert.True(created.Location.Zones[0].IsPrimary);
 
-        // Existing branch rename/primary change is locked
+        // Renaming or re-zoning an existing branch through create stays locked
         var lockedEdit = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(branchId, "Lahore Renamed", "PCE", 4, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, lockedEdit.StatusCode);
 
-        // Primary link cannot be unlinked
-        var unlinkPrimary = await _repo.RemoveLocationZoneSafelyAsync(branchId, 1, _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(409, unlinkPrimary.StatusCode);
+        // A branch can never be unlinked from its zone
+        var remove = await _repo.RemoveLocationZoneSafelyAsync(branchId, 1, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, remove.StatusCode);
+        Assert.Equal("BRANCH_ZONE_REQUIRED", remove.Code);
 
-        // Add secondary display-type link (LOCATION-DISPLAY -> Zone 2)
-        var addLink = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(200, addLink.StatusCode);
+        // A second zone is refused without an expected current zone (no implicit second link)
+        var addSecond = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, addSecond.StatusCode);
+        Assert.Equal("EXPECTED_ZONE_REQUIRED", addSecond.Code);
 
-        // Repeating same link is harmless no-op
-        var repeatLink = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(200, repeatLink.StatusCode);
-        Assert.True(repeatLink.NoOp);
+        // The zone's display type must match a supplied display type
+        var wrongType = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, "CUSTOMER-DISPLAY", 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(400, wrongType.StatusCode);
+        Assert.Equal("INVALID_ZONE_TYPE", wrongType.Code);
 
-        // Implicit replace without expectedZoneId -> 409 IMPLICIT_REPLACE_BLOCKED
-        var implicitReplace = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(409, implicitReplace.StatusCode);
-        Assert.Equal("IMPLICIT_REPLACE_BLOCKED", implicitReplace.Code);
+        // Same zone is a harmless no-op, but a stale expected zone is still rejected
+        var sameZone = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(1, null, null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, sameZone.StatusCode);
+        Assert.True(sameZone.NoOp);
+        var staleSame = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(1, null, 99), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, staleSame.StatusCode);
 
-        // Explicit replace with wrong expectedZoneId -> 409 STALE_BRANCH_LINK
-        var staleReplace = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, "LOCATION-DISPLAY", 99), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(409, staleReplace.StatusCode);
+        // Change zone with the correct expected zone
+        var change = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, change.StatusCode);
+        var afterChange = (await _repo.GetLocationsAsync()).Single(l => l.Id == branchId);
+        Assert.Equal(2, afterChange.PrimaryZoneId);
+        Assert.Single(afterChange.Zones);
+        Assert.Equal(2, afterChange.Zones[0].ZoneId);
+        Assert.Equal("LOCATION-DISPLAY", afterChange.Zones[0].DisplayType);
 
-        // Explicit replace with correct expectedZoneId -> 200
-        var explicitReplace = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, "LOCATION-DISPLAY", 2), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(200, explicitReplace.StatusCode);
+        // Changing again with the previous zone is stale
+        var staleChange = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(3, null, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, staleChange.StatusCode);
+        Assert.Equal("STALE_BRANCH_LINK", staleChange.Code);
+    }
 
-        // Pair and revoke a TV against (branchId, 3) -> unlink and replace must BOTH stay blocked (409)
-        var pairing = await _repo.StartDevicePairingAsync("Lobby TV", null, DateTime.UtcNow.AddMinutes(10));
-        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 3, "LOCATION-DISPLAY", "Lobby TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
+    [Fact]
+    public async Task BranchLinks_ChangeZoneMovesTvs_AndBlocksDisplayTypeChangeWhileTvsExist()
+    {
+        var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Karachi Clifton", "PCE", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, created.StatusCode);
+        var branchId = created.Location!.Id;
+
+        var pairing = await _repo.StartDevicePairingAsync("Counter TV", null, DateTime.UtcNow.AddMinutes(10));
+        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 1, "CUSTOMER-DISPLAY", "Counter TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
         Assert.True(approved.Ok);
-        var (revoked, _) = await _repo.RevokeDeviceAsync(approved.Device!.DeviceId, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var deviceId = approved.Device!.DeviceId;
+
+        // Active TV on a CUSTOMER-DISPLAY zone: switching to a LOCATION-DISPLAY zone is refused
+        var typeBlocked = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, typeBlocked.StatusCode);
+        Assert.Equal("DISPLAY_TYPE_CHANGE_BLOCKED", typeBlocked.Code);
+
+        // Switching to another CUSTOMER-DISPLAY zone is allowed, and the TV follows the branch
+        var sameType = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(4, "CUSTOMER-DISPLAY", 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, sameType.StatusCode);
+
+        await using (var db = new SqlConnection(_adminConnStr))
+        {
+            await db.OpenAsync();
+            await using var cmd = new SqlCommand("SELECT ZoneId, DisplayType FROM auth.Devices WHERE DeviceId = @Id;", db);
+            cmd.Parameters.AddWithValue("@Id", deviceId);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(4, reader.GetInt32(0));
+            Assert.Equal("CUSTOMER-DISPLAY", reader.GetString(1).Trim());
+        }
+
+        // A revoked TV still pins the branch's display type
+        var (revoked, _) = await _repo.RevokeDeviceAsync(deviceId, _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.True(revoked);
-
-        var blockedByRevoked = await _repo.RemoveLocationZoneSafelyAsync(branchId, 3, _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(409, blockedByRevoked.StatusCode);
-        Assert.Equal("LINK_REFERENCED_BY_DEVICES", blockedByRevoked.Code);
-
-        // Add & cleanly unlink an unused secondary link on branch 1
-        var addB1 = await _repo.AssignLocationZoneSafelyAsync(1, new AssignLocationZoneRequest(2, "LOCATION-DISPLAY", null), _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(200, addB1.StatusCode);
-        var unlinkB1 = await _repo.RemoveLocationZoneSafelyAsync(1, 2, _superAdminId, "SPCE_SUPER", "127.0.0.1");
-        Assert.Equal(200, unlinkB1.StatusCode);
+        var revokedBlocked = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(2, null, 4), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(409, revokedBlocked.StatusCode);
+        Assert.Equal("DISPLAY_TYPE_CHANGE_BLOCKED", revokedBlocked.Code);
     }
 
     [Fact]

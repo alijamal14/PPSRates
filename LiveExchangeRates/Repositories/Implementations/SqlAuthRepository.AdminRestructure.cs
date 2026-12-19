@@ -1509,69 +1509,72 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
         string? ipAddress,
         CancellationToken cancellationToken = default)
     {
-        var displayType = request.DisplayType.Trim();
-
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
         try
         {
-            int? primaryZoneId;
             await using (var locCmd = conn.CreateCommand())
             {
                 locCmd.Transaction = tx;
                 locCmd.CommandText = "SELECT ZoneId FROM dbo.Locations WITH (UPDLOCK, HOLDLOCK) WHERE Id = @LocationId;";
                 AddIntParam(locCmd, "@LocationId", locationId);
-                var val = await locCmd.ExecuteScalarAsync(cancellationToken);
-                if (val is null)
+                if (await locCmd.ExecuteScalarAsync(cancellationToken) is null)
                 {
                     await tx.RollbackAsync(cancellationToken);
                     return new BranchLinkResult(404, "LOCATION_NOT_FOUND", $"Branch #{locationId} not found.");
                 }
-                primaryZoneId = val == DBNull.Value ? null : Convert.ToInt32(val, CultureInfo.InvariantCulture);
             }
 
-            await using (var zCmd = conn.CreateCommand())
-            {
-                zCmd.Transaction = tx;
-                zCmd.CommandText = "SELECT COUNT(1) FROM dbo.Zones WITH (HOLDLOCK) WHERE ZoneID = @ZoneId AND DisplayType = @DisplayType;";
-                AddIntParam(zCmd, "@ZoneId", request.ZoneId);
-                AddParam(zCmd, "@DisplayType", displayType);
-                if (Convert.ToInt32(await zCmd.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
-                {
-                    await tx.RollbackAsync(cancellationToken);
-                    return new BranchLinkResult(400, "INVALID_ZONE_TYPE", "Invalid ZoneId and DisplayType combination.");
-                }
-            }
-
-            int? existingZoneId = null;
+            // A branch has at most one link, so this is the row a change replaces.
+            int? currentZoneId = null;
+            string? currentDisplayType = null;
             await using (var curCmd = conn.CreateCommand())
             {
                 curCmd.Transaction = tx;
-                curCmd.CommandText = "SELECT ZoneId FROM dbo.LocationZones WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId AND DisplayType = @DisplayType;";
+                curCmd.CommandText = "SELECT ZoneId, DisplayType FROM dbo.LocationZones WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId;";
                 AddIntParam(curCmd, "@LocationId", locationId);
-                AddParam(curCmd, "@DisplayType", displayType);
-                var val = await curCmd.ExecuteScalarAsync(cancellationToken);
-                if (val is not null && val != DBNull.Value)
+                await using var reader = await curCmd.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
                 {
-                    existingZoneId = Convert.ToInt32(val, CultureInfo.InvariantCulture);
+                    currentZoneId = reader.GetInt32(0);
+                    currentDisplayType = reader.GetString(1).Trim();
                 }
             }
 
-            if (existingZoneId is null)
+            string? targetDisplayType;
+            await using (var zCmd = conn.CreateCommand())
             {
-                if (request.ExpectedZoneId.HasValue)
-                {
-                    await tx.RollbackAsync(cancellationToken);
-                    return new BranchLinkResult(409, "STALE_BRANCH_LINK", "This display type no longer has a linked zone. Reload and try adding a link.");
-                }
+                zCmd.Transaction = tx;
+                zCmd.CommandText = "SELECT DisplayType FROM dbo.Zones WITH (HOLDLOCK) WHERE ZoneID = @ZoneId;";
+                AddIntParam(zCmd, "@ZoneId", request.ZoneId);
+                targetDisplayType = (await zCmd.ExecuteScalarAsync(cancellationToken) as string)?.Trim();
+            }
 
+            if (string.IsNullOrEmpty(targetDisplayType))
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return new BranchLinkResult(400, "INVALID_ZONE", $"Zone #{request.ZoneId} does not exist.");
+            }
+
+            // The zone decides the display type; a supplied type must agree with it.
+            if (!string.IsNullOrWhiteSpace(request.DisplayType)
+                && !string.Equals(request.DisplayType.Trim(), targetDisplayType, StringComparison.OrdinalIgnoreCase))
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return new BranchLinkResult(400, "INVALID_ZONE_TYPE", $"Zone #{request.ZoneId} is a {targetDisplayType} zone.");
+            }
+
+            if (currentZoneId is null)
+            {
                 await using (var ins = conn.CreateCommand())
                 {
                     ins.Transaction = tx;
-                    ins.CommandText = "INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @DisplayType);";
+                    ins.CommandText = @"
+INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @DisplayType);
+UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
                     AddIntParam(ins, "@LocationId", locationId);
                     AddIntParam(ins, "@ZoneId", request.ZoneId);
-                    AddParam(ins, "@DisplayType", displayType);
+                    AddParam(ins, "@DisplayType", targetDisplayType);
                     await ins.ExecuteNonQueryAsync(cancellationToken);
                 }
 
@@ -1584,62 +1587,61 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
                     "LOCATION",
                     locationId.ToString(CultureInfo.InvariantCulture),
                     null,
-                    JsonSerializer.Serialize(new { zoneId = request.ZoneId, displayType }),
+                    JsonSerializer.Serialize(new { zoneId = request.ZoneId, displayType = targetDisplayType }),
                     ipAddress,
                     null,
                     cancellationToken);
 
                 await tx.CommitAsync(cancellationToken);
-                return new BranchLinkResult(200, "OK", "Branch zone link added.");
+                return new BranchLinkResult(200, "OK", "Branch zone set.");
             }
 
-            if (existingZoneId.Value == request.ZoneId)
+            if (currentZoneId.Value == request.ZoneId)
             {
-                if (request.ExpectedZoneId.HasValue && request.ExpectedZoneId.Value != existingZoneId.Value)
+                if (request.ExpectedZoneId.HasValue && request.ExpectedZoneId.Value != currentZoneId.Value)
                 {
                     await tx.RollbackAsync(cancellationToken);
-                    return new BranchLinkResult(409, "STALE_BRANCH_LINK", "Branch link changed since you loaded it. Reload before retrying.");
+                    return new BranchLinkResult(409, "STALE_BRANCH_LINK", "Branch zone changed since you loaded it. Reload before retrying.");
                 }
 
                 await tx.CommitAsync(cancellationToken);
-                return new BranchLinkResult(200, "NO_OP", "Zone is already linked to this branch.", NoOp: true);
+                return new BranchLinkResult(200, "NO_OP", "Zone is already this branch's zone.", NoOp: true);
             }
 
-            // Replacing an existing link
             if (!request.ExpectedZoneId.HasValue)
             {
                 await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "IMPLICIT_REPLACE_BLOCKED", "A zone is already linked for this display type. Use Replace and confirm the existing zone.");
+                return new BranchLinkResult(409, "EXPECTED_ZONE_REQUIRED", "Send the branch's current zone as expectedZoneId to change it.");
             }
 
-            if (request.ExpectedZoneId.Value != existingZoneId.Value)
+            if (request.ExpectedZoneId.Value != currentZoneId.Value)
             {
                 await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "STALE_BRANCH_LINK", "Another change modified this branch link. Reload and review before replacing.");
+                return new BranchLinkResult(409, "STALE_BRANCH_LINK", "Another change modified this branch's zone. Reload and review before changing it.");
             }
 
-            if (primaryZoneId.HasValue && primaryZoneId.Value == existingZoneId.Value)
+            var displayTypeChanges = !string.Equals(currentDisplayType, targetDisplayType, StringComparison.OrdinalIgnoreCase);
+            if (displayTypeChanges && await LinkHasDeviceOrPairingReferenceAsync(conn, tx, locationId, currentZoneId.Value, cancellationToken))
             {
                 await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "PRIMARY_LINK_LOCKED", "The primary zone link for this branch is locked and cannot be replaced in this release.");
+                return new BranchLinkResult(409, "DISPLAY_TYPE_CHANGE_BLOCKED", "TVs or pending pairings use this branch's zone, so its display type cannot change.");
             }
 
-            if (await LinkHasDeviceOrPairingReferenceAsync(conn, tx, locationId, existingZoneId.Value, cancellationToken))
+            // The device FK cascades the ZoneId change to auth.Devices (see migration 013).
+            await using (var upd = conn.CreateCommand())
             {
-                await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "LINK_REFERENCED_BY_DEVICES", "This branch link is referenced by active or revoked TV devices and cannot be replaced.");
-            }
-
-            await using (var rep = conn.CreateCommand())
-            {
-                rep.Transaction = tx;
-                rep.CommandText = @"
-DELETE FROM dbo.LocationZones WHERE LocationId = @LocationId AND DisplayType = @DisplayType;
-INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @DisplayType);";
-                AddIntParam(rep, "@LocationId", locationId);
-                AddIntParam(rep, "@ZoneId", request.ZoneId);
-                AddParam(rep, "@DisplayType", displayType);
-                await rep.ExecuteNonQueryAsync(cancellationToken);
+                upd.Transaction = tx;
+                upd.CommandText = @"
+UPDATE dbo.LocationZones SET ZoneId = @NewZoneId, DisplayType = @DisplayType WHERE LocationId = @LocationId AND ZoneId = @OldZoneId;
+UPDATE dbo.Locations SET ZoneId = @NewZoneId WHERE Id = @LocationId;
+UPDATE auth.DevicePairings SET ZoneId = @NewZoneId, DisplayType = @DisplayType WHERE LocationId = @LocationId AND ZoneId = @OldZoneId AND Status IN (N'PENDING', N'APPROVED');
+IF EXISTS (SELECT 1 FROM auth.Devices WHERE LocationId = @LocationId AND ZoneId = @NewZoneId)
+    UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;";
+                AddIntParam(upd, "@LocationId", locationId);
+                AddIntParam(upd, "@OldZoneId", currentZoneId.Value);
+                AddIntParam(upd, "@NewZoneId", request.ZoneId);
+                AddParam(upd, "@DisplayType", targetDisplayType);
+                await upd.ExecuteNonQueryAsync(cancellationToken);
             }
 
             await InsertAuditAsync(
@@ -1647,17 +1649,17 @@ INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@Locatio
                 tx,
                 actorGuid,
                 actorUsername,
-                "LOCATION_ZONE_REPLACED",
+                "LOCATION_ZONE_CHANGED",
                 "LOCATION",
                 locationId.ToString(CultureInfo.InvariantCulture),
-                JsonSerializer.Serialize(new { zoneId = existingZoneId.Value, displayType }),
-                JsonSerializer.Serialize(new { zoneId = request.ZoneId, displayType }),
+                JsonSerializer.Serialize(new { zoneId = currentZoneId.Value, displayType = currentDisplayType }),
+                JsonSerializer.Serialize(new { zoneId = request.ZoneId, displayType = targetDisplayType }),
                 ipAddress,
                 null,
                 cancellationToken);
 
             await tx.CommitAsync(cancellationToken);
-            return new BranchLinkResult(200, "OK", "Branch zone link replaced.");
+            return new BranchLinkResult(200, "OK", "Branch zone changed.");
         }
         catch
         {
@@ -1666,97 +1668,15 @@ INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@Locatio
         }
     }
 
-    public async Task<BranchLinkResult> RemoveLocationZoneSafelyAsync(
+    // A branch must keep exactly one zone, so unlinking is never allowed. Change the zone instead.
+    public Task<BranchLinkResult> RemoveLocationZoneSafelyAsync(
         int locationId,
         int zoneId,
         Guid? actorGuid,
         string? actorUsername,
         string? ipAddress,
         CancellationToken cancellationToken = default)
-    {
-        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
-        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
-        try
-        {
-            int? primaryZoneId;
-            await using (var locCmd = conn.CreateCommand())
-            {
-                locCmd.Transaction = tx;
-                locCmd.CommandText = "SELECT ZoneId FROM dbo.Locations WITH (UPDLOCK, HOLDLOCK) WHERE Id = @LocationId;";
-                AddIntParam(locCmd, "@LocationId", locationId);
-                var val = await locCmd.ExecuteScalarAsync(cancellationToken);
-                if (val is null)
-                {
-                    await tx.RollbackAsync(cancellationToken);
-                    return new BranchLinkResult(404, "LOCATION_NOT_FOUND", $"Branch #{locationId} not found.");
-                }
-                primaryZoneId = val == DBNull.Value ? null : Convert.ToInt32(val, CultureInfo.InvariantCulture);
-            }
-
-            string? existingDisplayType;
-            await using (var linkCmd = conn.CreateCommand())
-            {
-                linkCmd.Transaction = tx;
-                linkCmd.CommandText = "SELECT DisplayType FROM dbo.LocationZones WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId AND ZoneId = @ZoneId;";
-                AddIntParam(linkCmd, "@LocationId", locationId);
-                AddIntParam(linkCmd, "@ZoneId", zoneId);
-                existingDisplayType = await linkCmd.ExecuteScalarAsync(cancellationToken) as string;
-            }
-
-            if (string.IsNullOrEmpty(existingDisplayType))
-            {
-                await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(404, "LINK_NOT_FOUND", "Branch-zone link not found.");
-            }
-
-            if (primaryZoneId.HasValue && primaryZoneId.Value == zoneId)
-            {
-                await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "PRIMARY_LINK_LOCKED", "The primary zone link for this branch is locked and cannot be unlinked.");
-            }
-
-            if (await LinkHasDeviceOrPairingReferenceAsync(conn, tx, locationId, zoneId, cancellationToken))
-            {
-                await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "LINK_REFERENCED_BY_DEVICES", "This branch link is referenced by active or revoked TV devices and cannot be unlinked.");
-            }
-
-            await using (var delCmd = conn.CreateCommand())
-            {
-                delCmd.Transaction = tx;
-                delCmd.CommandText = "DELETE FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId;";
-                AddIntParam(delCmd, "@LocationId", locationId);
-                AddIntParam(delCmd, "@ZoneId", zoneId);
-                if (await delCmd.ExecuteNonQueryAsync(cancellationToken) != 1)
-                {
-                    await tx.RollbackAsync(cancellationToken);
-                    return new BranchLinkResult(404, "LINK_NOT_FOUND", "Branch-zone link not found.");
-                }
-            }
-
-            await InsertAuditAsync(
-                conn,
-                tx,
-                actorGuid,
-                actorUsername,
-                "LOCATION_ZONE_REMOVED",
-                "LOCATION",
-                locationId.ToString(CultureInfo.InvariantCulture),
-                JsonSerializer.Serialize(new { zoneId, displayType = existingDisplayType.Trim() }),
-                null,
-                ipAddress,
-                null,
-                cancellationToken);
-
-            await tx.CommitAsync(cancellationToken);
-            return new BranchLinkResult(200, "OK", "Branch zone link removed.");
-        }
-        catch
-        {
-            await tx.RollbackAsync(cancellationToken);
-            throw;
-        }
-    }
+        => Task.FromResult(new BranchLinkResult(409, "BRANCH_ZONE_REQUIRED", "A branch must keep exactly one zone. Change its zone instead."));
 
     private static async Task<bool> LinkHasDeviceOrPairingReferenceAsync(
         DbConnection conn,

@@ -115,9 +115,9 @@ public sealed class AdminDirectoryController : ControllerBase
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
         if (ReadOnlyPausedResult() is { } paused) return paused;
 
-        if (request is null || request.ZoneId <= 0 || string.IsNullOrWhiteSpace(request.DisplayType))
+        if (request is null || request.ZoneId <= 0)
         {
-            return BadRequest(new { ok = false, error = "ZoneId and DisplayType are required." });
+            return BadRequest(new { ok = false, error = "ZoneId is required." });
         }
 
         var res = await _authRepo.AssignLocationZoneSafelyAsync(locationId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);

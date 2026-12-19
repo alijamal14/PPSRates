@@ -207,7 +207,7 @@ public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, string Display
 public sealed record UpsertLocationRequest(int? Id, string Location, string Company, int? PrimaryZoneId, int Status);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record AssignLocationZoneRequest(int ZoneId, string DisplayType, int? ExpectedZoneId = null);
+public sealed record AssignLocationZoneRequest(int ZoneId, string? DisplayType = null, int? ExpectedZoneId = null);
 
 public sealed record AdminUserSummary(
     Guid LoginGuid,
