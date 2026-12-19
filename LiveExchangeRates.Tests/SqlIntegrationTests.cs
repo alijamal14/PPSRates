@@ -407,6 +407,55 @@ END");
     }
 
     [Fact]
+    public async Task Migration013_CollapsesExtraLinks_MovesTvs_AndAudits()
+    {
+        var deviceId = Guid.NewGuid();
+        await using var db = new SqlConnection(_adminConnStr);
+        await db.OpenAsync();
+
+        // Recreate pre-013 data: branch 1 has a second (LOCATION-DISPLAY) link with a TV on it.
+        await ExecAsync(db, "ALTER TABLE dbo.LocationZones DROP CONSTRAINT UQ_LocationZones_Location;");
+        await ExecAsync(db, "INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (1, 2, N'LOCATION-DISPLAY');");
+        await ExecAsync(db, $@"
+INSERT INTO auth.Devices (DeviceId, Name, LocationId, ZoneId, DisplayType, TokenHash, Status)
+VALUES ('{deviceId}', N'Counter TV', 1, 2, N'LOCATION-DISPLAY', CRYPT_GEN_RANDOM(32), N'ACTIVE');");
+
+        var migration = await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "013_one_zone_per_branch.sql"));
+        await ExecBatchesAsync(db, migration);
+
+        async Task<int> CountAsync(string sql)
+        {
+            await using var cmd = new SqlCommand(sql, db);
+            return Convert.ToInt32(await cmd.ExecuteScalarAsync());
+        }
+
+        // Only the primary link remains, and the one-link rule is back
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM dbo.LocationZones WHERE LocationId = 1;"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM dbo.LocationZones WHERE LocationId = 1 AND ZoneId = 1;"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.key_constraints WHERE name = N'UQ_LocationZones_Location';"));
+
+        // The TV moved to the primary zone and its display type
+        Assert.Equal(1, await CountAsync($"SELECT COUNT(1) FROM auth.Devices WHERE DeviceId = '{deviceId}' AND ZoneId = 1 AND DisplayType = N'CUSTOMER-DISPLAY';"));
+
+        // Both changes are audited with before/after state
+        Assert.Equal(1, await CountAsync($@"
+SELECT COUNT(1) FROM audit.ChangeLog
+WHERE Action = N'DEVICE_ZONE_MOVED' AND EntityType = N'DEVICE' AND EntityId = '{deviceId}'
+  AND CorrelationId = N'013_one_zone_per_branch'
+  AND JSON_VALUE(BeforeJson, '$.zoneId') = '2' AND JSON_VALUE(AfterJson, '$.zoneId') = '1';"));
+        Assert.Equal(1, await CountAsync(@"
+SELECT COUNT(1) FROM audit.ChangeLog
+WHERE Action = N'LOCATION_ZONE_REMOVED' AND EntityType = N'LOCATION' AND EntityId = N'1'
+  AND CorrelationId = N'013_one_zone_per_branch'
+  AND JSON_VALUE(BeforeJson, '$.zoneId') = '2';"));
+
+        // Re-running changes nothing and writes no new audit rows
+        var before = await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'013_one_zone_per_branch';");
+        await ExecBatchesAsync(db, migration);
+        Assert.Equal(before, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'013_one_zone_per_branch';"));
+    }
+
+    [Fact]
     public async Task CustomRoles_StringAggCatalog_SucceedsWithoutTypeMismatch()
     {
         var created = await _repo.SaveCustomRoleAsync(
