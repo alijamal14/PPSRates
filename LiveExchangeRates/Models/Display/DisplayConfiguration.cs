@@ -82,6 +82,7 @@ public static class DisplayConfiguration
                 "tickerFooterText" => Text(value, 140),
                 "ppsSupportPhones" => Text(value, 120),
                 "showFooterCredit" => Boolean(value),
+                "showPauseButton" or "showRefreshButton" or "showInstallButton" => Boolean(value),
                 "footerCreditText" => Text(value, 80),
                 "footerCreditPhone" => value is JsonValue pv && pv.TryGetValue<string>(out var phone) && phone.Length <= 40,
                 "graphDefaultSymbol" => Symbol(value),
