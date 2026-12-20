@@ -33,6 +33,12 @@ try {
     Write-Output "/rates/api/auth/me -> HTTP $([int]$meRes.StatusCode) | CacheControl=$($meRes.Headers.CacheControl)"
     if ([int]$meRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for unauthenticated /rates/api/auth/me.' }
 
+    $cookieReq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, "$PortalBase/rates/api/auth/me")
+    $cookieReq.Headers.Add('Cookie', 'pps_session=verify-prod-invalid-session-token')
+    $cookieMeRes = $client.SendAsync($cookieReq).GetAwaiter().GetResult()
+    Write-Output "/rates/api/auth/me (with cookie) -> HTTP $([int]$cookieMeRes.StatusCode)"
+    if ([int]$cookieMeRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for invalid session cookie on /rates/api/auth/me (502 indicates missing auth SQL migration).' }
+
     $me = $meRes.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
     if ($me.authRequired -isnot [bool]) { throw 'Missing authentication policy in /auth/me.' }
     $dsRes = $client.GetAsync("$PortalBase/rates/api/display-settings").GetAwaiter().GetResult()
