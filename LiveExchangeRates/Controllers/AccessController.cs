@@ -127,6 +127,60 @@ ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY",
         return Ok(new { total, entries });
     }
 
+    /// <summary>Everything a user did, or that was done to them or their sessions (SuperAdmin only).</summary>
+    [HttpGet("users/{id:guid}/activity")]
+    public async Task<IActionResult> UserActivity(Guid id, [FromQuery] int offset, [FromQuery] int size, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (offset < 0 || size is not (10 or 25 or 50 or 100)) return BadRequest();
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        await using var cmd = Query(c, null, @"
+SELECT A.OccurredAtUtc, A.ActorUsername, A.Action, A.EntityType, A.EntityId, A.IpAddress,
+       CASE WHEN A.ActorLoginGUID = @User THEN 1 ELSE 0 END AS ByUser, COUNT(*) OVER()
+FROM audit.ChangeLog AS A
+WHERE A.ActorLoginGUID = @User
+   OR (A.EntityType = N'USER' AND A.EntityId = @UserText)
+   OR (A.EntityType = N'SESSION' AND EXISTS (SELECT 1 FROM auth.Sessions AS S WHERE S.LoginGUID = @User AND CONVERT(nvarchar(36), S.SessionId) = A.EntityId))
+ORDER BY A.AuditId DESC OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY;",
+            ("User", id), ("UserText", id.ToString()), ("Skip", offset), ("Take", size));
+        var entries = new List<object>();
+        int total = 0;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            total = reader.GetInt32(7);
+            entries.Add(new
+            {
+                occurredAtUtc = DateTime.SpecifyKind(reader.GetDateTime(0), DateTimeKind.Utc),
+                actorUsername = reader[1].ToString(),
+                action = reader.GetString(2),
+                entityType = reader.GetString(3),
+                entityId = reader.GetString(4),
+                ipAddress = reader[5].ToString(),
+                byUser = reader.GetInt32(6) == 1
+            });
+        }
+        return Ok(new { ok = true, total, entries });
+    }
+
+    /// <summary>Sign out one session of another user (SuperAdmin only).</summary>
+    [HttpDelete("users/{id:guid}/sessions/{sessionId:guid}")]
+    public async Task<IActionResult> RevokeUserSession(Guid id, Guid sessionId, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+
+        var (revoked, newEpoch) = await auth.RevokeUserSessionByIdAsync(id, sessionId, ct);
+        if (!revoked) return NotFound(new { ok = false, error = "Session not found or already signed out." });
+
+        epoch.NotifyLocalBump(newEpoch);
+        await auth.WriteAuditAsync(actor.LoginGuid, actor.Username, "SESSION_REVOKED", "SESSION", sessionId.ToString(), null,
+            JsonSerializer.Serialize(new { userId = id, byAdmin = true }), AuthCookieHelper.GetClientIp(HttpContext), null, ct);
+        return Ok(new { ok = true, signedOutCurrent = actor.SessionId == sessionId });
+    }
+
     [HttpGet("permissions")]
     public async Task<IActionResult> PermissionsCatalogue(CancellationToken ct)
     {
@@ -254,17 +308,19 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
         if (preStatus != PreconditionStatus.Valid || token is null)
             return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the user's current access ETag.");
 
-        if (request is null || request.Roles is null || request.Scopes is null || request.CustomGrants is null)
-            return BadRequest(new { ok = false, error = "Roles, Scopes, and CustomGrants are required." });
+        if (request is null || request.Roles is null || request.CustomGrants is null)
+            return BadRequest(new { ok = false, error = "Roles and CustomGrants are required." });
 
         if (request.Roles.Count == 0 || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r.Trim(), StringComparer.Ordinal)))
             return BadRequest(new { ok = false, error = "Choose at least one valid built-in role." });
 
-        if (!ValidScopes(request.Scopes))
-            return BadRequest(new { ok = false, error = "Scopes must be exclusive ALL or valid ZONE/LOCATION targets." });
+        if (request.CustomGrants.Any(g => g.RoleId <= 0))
+            return BadRequest(new { ok = false, error = "Each custom grant must specify a valid role." });
 
-        if (request.CustomGrants.Any(g => g.RoleId <= 0 || (g.Scope == "ALL" ? g.ScopeId != 0 : g.Scope is not ("ZONE" or "LOCATION") || g.ScopeId <= 0)))
-            return BadRequest(new { ok = false, error = "Each custom grant must specify a valid role and scope target." });
+        var derived = RoleScopeRules.Derive(request.Roles.Select(r => r.Trim()), request.LocationsId);
+        if (derived is null)
+            return BadRequest(new { ok = false, error = "Individual users need a branch." });
+        request = request with { Scopes = derived, CustomGrants = RoleScopeRules.GlobalGrants(request.CustomGrants) };
 
         var res = await auth.UpdateUserAccessAsync(
             id,
@@ -822,11 +878,4 @@ DELETE auth.Sessions WHERE LoginGUID=@User;", new { id }, ct);
 
         return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
     }
-
-    private static bool ValidScopes(IReadOnlyList<UserScopeEntry>? scopes) =>
-        scopes != null && scopes.All(s => s is
-            { ScopeType: "ALL", ZoneId: null, LocationId: null } or
-            { ScopeType: "ZONE", ZoneId: > 0, LocationId: null } or
-            { ScopeType: "LOCATION", LocationId: > 0, ZoneId: null }) &&
-        (!scopes.Any(s => s.ScopeType == "ALL") || scopes.Count == 1);
 }
