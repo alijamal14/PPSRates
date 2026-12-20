@@ -7,7 +7,7 @@ ASP.NET Core (`.NET 11.0`) Web API serving multi-zone FX rates, RBAC authenticat
 | Area | Endpoints | Notes |
 |---|---|---|
 | **Live Display** | `GET /api/v1/LiveRates/display`, `/display/zones`, `/display/zones/{zoneId}`, `/display/history`, `/display/zones/{zoneId}/history`, `/display/stream`, `/display/zones/{zoneId}/stream` | RAM-cached 2s SQL snapshot + 120-point intraday ring buffer + SSE hub (max 600 subscribers). Returns `404` for out-of-scope zones, `401` when `IsAuthRequired` is active, `Cache-Control: private, no-store` under auth, and fails closed (`503`) if snapshot age exceeds 15s. |
-| **Zone Pricing** | `GET/PUT /api/v1/LiveRates/zones/{zoneId}/settings` | Accepts flat & nested `RateSettings` JSON, enforces Base > 0, `Commission`/`TTCommission` in `[-20, 20]`, max 6 decimals, `If-Match`/`RowVersion` (`412` on conflict), `admin.UpdateZonePricing`, and immediate snapshot refresh. |
+| **Zone Pricing** | `GET/PUT /api/v1/LiveRates/zones/{zoneId}/settings` | Accepts flat & nested `RateSettings` JSON with per-currency `IsActive` flag (default `true`), enforces Base > 0, `Commission`/`TTCommission` in `[-20, 20]`, max 6 decimals, `If-Match`/`RowVersion` (`412` on conflict), `admin.UpdateZonePricing`, and immediate snapshot refresh. |
 | **Auth** | `POST /api/v1/auth/login`, `/logout`, `/totp/setup`, `/totp/confirm`, `/totp/disable`, `/password`, `GET /me`, `GET /sessions`, `DELETE /sessions/{id}`, `POST /sessions/revoke-others` | `__Host-pps.sid` HttpOnly/Secure/SameSite=Strict cookie (8h idle, 12h max), `X-CSRF-Token`, PBKDF2-SHA256 (`210k` iterations), RFC 6238 TOTP (`PCE Live Rates` issuer) + AES-GCM, 5-attempt lockout, per-user concurrent session limits (`evict_oldest`/`block_new`), Cloudflare geo/device session tracking, `SecurityStamp` rotation. |
 | **TV Devices** | `POST /api/v1/devices/pair/start`, `/pair/poll`, `/pair/{id}/approve`, `/pair/{id}/reject`, `/{id}/revoke`, `GET /pair/pending`, `GET /` | 6-char pairing codes bound to `dbo.LocationZones`, 256-bit `__Host-pps.dev` cookie (SHA-256 hashed in SQL), offline alert (>10m), `auth.RevocationEpoch` SSE termination within 5s. |
 | **Display Settings** | `GET /api/v1/display-settings`, `GET /all`, `GET /history`, `POST /restore`, `PUT /` | SQL-backed layout & announcement settings (`LOCATION` → `ZONE` → `GLOBAL` inheritance in `display.Settings`), `GLOBAL:999` excluded from display reads/history/restore, `If-Match`/`RowVersion` `412`, instant SSE `event: config` broadcast. |
@@ -38,6 +38,8 @@ Run idempotently in order against `DBRatesLiveApi`:
 - `008_tv_health.sql` — Adds `AppliedRevision`, `AppVersion`, and `HeartbeatAtUtc` on `auth.Devices`.
 - `009_access.sql` — Adds `auth.CustomRoles`, `auth.RolePermissions`, `auth.RoleScopes`, and pending TOTP columns.
 - `010_admin_restructure.sql` — Adds `ProfileVersion` / `AccessVersion` on `dbo.LoginUsers` and creates least-privilege `admin.DeleteUser` SP (`EXECUTE` granted to `pps_write_role`).
+- `011_admin_zones_crud.sql` .. `017_scope_from_role.sql` — Zones CRUD, IP ban, one-zone-per-branch, display-type removal, companies, account password options (`auth.PasswordPolicy`), and role-derived scope.
+- `018_currency_active_status.sql` — Adds per-zone `IsActive` currency status to `RateSettings` JSON (`GetZoneSettingsByZoneid`, `admin.UpdateZonePricing`) and excludes inactive currencies from `GetLiveRatesByZoneid`.
 
 ## Local Development, Deploy & Verification Tools
 

@@ -40,6 +40,9 @@ public sealed class ZoneRateSettingItem
     [JsonPropertyName("TTCommission")]
     [JsonRequired]
     public decimal TtCommission { get; set; }
+
+    [JsonPropertyName("IsActive")]
+    public bool IsActive { get; set; } = true;
 }
 
 /// <summary>
