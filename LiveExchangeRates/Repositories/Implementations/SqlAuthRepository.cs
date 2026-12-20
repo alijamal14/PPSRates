@@ -1422,9 +1422,13 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
                 syncCmd.CommandText = @"
 DECLARE @Dt NVARCHAR(100);
 SELECT @Dt = DisplayType FROM dbo.Zones WHERE ZoneID = @ZoneId;
-IF @Dt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId AND DisplayType = @Dt)
+IF @Dt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId)
 BEGIN
     INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @Dt);
+END
+ELSE IF @Dt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId)
+BEGIN
+    THROW 50020, N'Use Change zone to move a branch to another zone.', 1;
 END";
                 AddIntParam(syncCmd, "@LocationId", locId);
                 AddIntParam(syncCmd, "@ZoneId", request.PrimaryZoneId.Value);
@@ -1447,64 +1451,12 @@ END";
 
     public async Task<(bool Ok, string? Error)> AssignLocationZoneAsync(int locationId, AssignLocationZoneRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
     {
-        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
-        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
-        try
-        {
-            await using (var chk = conn.CreateCommand())
-            {
-                chk.Transaction = tx;
-                chk.CommandText = @"
-SELECT COUNT(1)
-FROM dbo.Locations AS L
-JOIN dbo.Zones AS Z ON Z.ZoneID = @ZoneId AND Z.DisplayType = @DisplayType
-WHERE L.Id = @LocationId;";
-                AddIntParam(chk, "@LocationId", locationId);
-                AddIntParam(chk, "@ZoneId", request.ZoneId);
-                AddParam(chk, "@DisplayType", request.DisplayType.Trim());
-                var cnt = Convert.ToInt32(await chk.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-                if (cnt == 0)
-                {
-                    await tx.RollbackAsync(cancellationToken);
-                    return (false, "Invalid LocationId, ZoneId, or DisplayType combination.");
-                }
-            }
-
-            await using (var up = conn.CreateCommand())
-            {
-                up.Transaction = tx;
-                up.CommandText = @"
-DELETE FROM dbo.LocationZones WHERE LocationId = @LocationId AND DisplayType = @DisplayType;
-INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @DisplayType);";
-                AddIntParam(up, "@LocationId", locationId);
-                AddIntParam(up, "@ZoneId", request.ZoneId);
-                AddParam(up, "@DisplayType", request.DisplayType.Trim());
-                await up.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "LOCATION_ZONE_ASSIGNED", "LOCATION", locationId.ToString(CultureInfo.InvariantCulture), null, JsonSerializer.Serialize(request), ipAddress, null, cancellationToken);
-            await tx.CommitAsync(cancellationToken);
-            return (true, null);
-        }
-        catch
-        {
-            await tx.RollbackAsync(cancellationToken);
-            throw;
-        }
+        var result = await AssignLocationZoneSafelyAsync(locationId, request, actorGuid, actorUsername, ipAddress, cancellationToken);
+        return result.StatusCode == 200 ? (true, null) : (false, result.Message);
     }
 
-    public async Task<(bool Ok, string? Error)> RemoveLocationZoneAsync(int locationId, int zoneId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
-    {
-        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId;";
-        AddIntParam(cmd, "@LocationId", locationId);
-        AddIntParam(cmd, "@ZoneId", zoneId);
-        var rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
-        if (rows == 0) return (false, "Location-zone binding not found.");
-        await WriteAuditAsync(actorGuid, actorUsername, "LOCATION_ZONE_REMOVED", "LOCATION", locationId.ToString(CultureInfo.InvariantCulture), null, JsonSerializer.Serialize(new { zoneId }), ipAddress, null, cancellationToken);
-        return (true, null);
-    }
+    public Task<(bool Ok, string? Error)> RemoveLocationZoneAsync(int locationId, int zoneId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
+        => Task.FromResult<(bool Ok, string? Error)>((false, "A branch must keep exactly one zone. Change its zone instead."));
 
     public async Task<IReadOnlyList<AdminUserSummary>> GetUsersAsync(CancellationToken cancellationToken = default)
     {
