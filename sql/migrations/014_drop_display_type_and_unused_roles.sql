@@ -3,7 +3,8 @@
 --   1. Live rates and zone settings return the full currency list for every zone.
 --   2. admin.CreateZone / UpdateZone / DeleteZone no longer take or return DisplayType.
 --   3. DisplayType is dropped from dbo.LocationZones, auth.Devices, auth.DevicePairings and dbo.Zones.
---   4. Roles: SuperAdmin, Admin and Individual stay (added if missing); every other role and its
+--   4. Roles: SuperAdmin, Admin and Individual stay (added if missing); Branch holders become
+--      Individual users scoped to their own branch; every other role and its
 --      assignments, scopes and permissions are deleted, with one audit row per removed assignment.
 -- Safe to re-run. Deploy together with the API that no longer sends @DisplayType.
 
@@ -845,6 +846,37 @@ USING (VALUES
 ON target.RoleName = src.RoleName
 WHEN NOT MATCHED THEN
     INSERT (RoleName, Description) VALUES (src.RoleName, src.Description);
+
+-- Branch logins become Individual users scoped to their own branch (LoginUsers.LocationsId),
+-- so they keep a role when Branch is deleted below. Audited as USER_ROLES_UPDATED.
+DECLARE @IndividualId INT = (SELECT RoleId FROM auth.Roles WHERE RoleName = N'Individual');
+DECLARE @Moved TABLE (LoginGUID UNIQUEIDENTIFIER PRIMARY KEY, LocationId INT NULL);
+INSERT INTO @Moved (LoginGUID, LocationId)
+SELECT DISTINCT UR.LoginGUID, L.Id
+FROM auth.UserRoles AS UR
+JOIN auth.Roles AS R ON R.RoleId = UR.RoleId AND R.RoleName = N'Branch'
+JOIN dbo.LoginUsers AS U ON U.LoginGUID = UR.LoginGUID
+LEFT JOIN dbo.Locations AS L ON L.Id = U.LocationsId;
+
+INSERT INTO auth.UserRoles (LoginGUID, RoleId)
+SELECT M.LoginGUID, @IndividualId FROM @Moved AS M
+WHERE NOT EXISTS (SELECT 1 FROM auth.UserRoles AS X WHERE X.LoginGUID = M.LoginGUID AND X.RoleId = @IndividualId);
+
+INSERT INTO auth.UserScopes (LoginGUID, ScopeType, ZoneId, LocationId)
+SELECT M.LoginGUID, N'LOCATION', NULL, M.LocationId FROM @Moved AS M
+WHERE M.LocationId IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM auth.UserScopes AS X
+                  WHERE X.LoginGUID = M.LoginGUID AND X.ScopeType = N'LOCATION' AND X.LocationId = M.LocationId);
+
+UPDATE U SET AccessVersion = U.AccessVersion + 1
+FROM dbo.LoginUsers AS U JOIN @Moved AS M ON M.LoginGUID = U.LoginGUID;
+
+INSERT INTO audit.ChangeLog (ActorLoginGUID, ActorUsername, Action, EntityType, EntityId, BeforeJson, AfterJson, IpAddress, CorrelationId)
+SELECT NULL, N'migration:014', N'USER_ROLES_UPDATED', N'USER', CONVERT(NVARCHAR(64), M.LoginGUID),
+       N'{"role":"Branch"}',
+       (SELECT N'Individual' AS role, N'LOCATION' AS scopeType, M.LocationId AS locationId FOR JSON PATH, WITHOUT_ARRAY_WRAPPER),
+       NULL, @Corr
+FROM @Moved AS M;
 
 DECLARE @Removed TABLE (RoleId INT PRIMARY KEY, RoleName NVARCHAR(64));
 INSERT INTO @Removed (RoleId, RoleName)

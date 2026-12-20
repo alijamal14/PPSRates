@@ -199,7 +199,7 @@ public sealed class DevicePairingController : ControllerBase
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
         // A pending request has no branch yet, so this matches who can see the pending list.
-        if (!principal.Has("devices.pair") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        if (!principal.Has("devices.pair") && !principal.IsInRole(RoleNames.SuperAdmin))
         {
             return Forbid();
         }

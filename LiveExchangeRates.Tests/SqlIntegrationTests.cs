@@ -441,6 +441,11 @@ END");
         }
         await ExecAsync(db, $@"
 INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{_operatorId}', RoleId FROM auth.Roles WHERE RoleName = N'TreasuryAdmin';");
+        // A live-style Branch login at location 1, with no other role.
+        var branchUserId = await SeedUserAsync("SPCE01IBD2", "Branch login", [], [], 1);
+        await ExecAsync(db, "INSERT INTO auth.Roles (RoleName, Description) VALUES (N'Branch', N'old');");
+        await ExecAsync(db, $@"
+INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{branchUserId}', RoleId FROM auth.Roles WHERE RoleName = N'Branch';");
 
         var migration = await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "014_drop_display_type_and_unused_roles.sql"));
         await ExecBatchesAsync(db, migration);
@@ -463,6 +468,18 @@ WHERE Action = N'USER_ROLE_REMOVED' AND EntityId = '{_operatorId}'
   AND CorrelationId = N'014_drop_display_type_and_unused_roles'
   AND JSON_VALUE(BeforeJson, '$.role') = N'TreasuryAdmin';"));
 
+        // The Branch login became an Individual scoped to its own branch, audited.
+        Assert.Equal(1, await CountAsync($@"
+SELECT COUNT(1) FROM auth.UserRoles AS UR JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
+WHERE UR.LoginGUID = '{branchUserId}' AND R.RoleName = N'Individual';"));
+        Assert.Equal(1, await CountAsync($@"
+SELECT COUNT(1) FROM auth.UserScopes WHERE LoginGUID = '{branchUserId}' AND ScopeType = N'LOCATION' AND LocationId = 1;"));
+        Assert.Equal(1, await CountAsync($@"
+SELECT COUNT(1) FROM audit.ChangeLog
+WHERE Action = N'USER_ROLES_UPDATED' AND EntityId = '{branchUserId}'
+  AND CorrelationId = N'014_drop_display_type_and_unused_roles'
+  AND JSON_VALUE(AfterJson, '$.role') = N'Individual' AND JSON_VALUE(AfterJson, '$.locationId') = N'1';"));
+
         // Live rates now always use the full currency list: the procedure has a single symbol list.
         Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.GetLiveRatesByZoneid') AND definition LIKE N'%''NZD''%' AND definition NOT LIKE N'%CUSTOMER-DISPLAY%';"));
 
@@ -482,7 +499,7 @@ WHERE Action = N'USER_ROLE_REMOVED' AND EntityId = '{_operatorId}'
         Assert.DoesNotContain(await _repo.GetPendingPairingsAsync(), p => p.PairingId == pairing.PairingId);
         Assert.Equal("REJECTED", (await _repo.PollDevicePairingAsync(pairing.PairingId)).Status);
         Assert.False(await _repo.RejectPairingAsync(pairing.PairingId, _superAdminId, "SPCE_SUPER", "127.0.0.1"));
-        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(1, 1, "LOCATION-DISPLAY", "TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
+        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(1, 1, "TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
         Assert.False(approved.Ok);
     }
 
