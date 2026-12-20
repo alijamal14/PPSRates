@@ -405,6 +405,39 @@ END");
     }
 
     [Fact]
+    public async Task PasswordOptions_MustChange_Expiry_NeverExpires_AndChangeClears()
+    {
+        await using var db = new SqlConnection(_adminConnStr);
+        await db.OpenAsync();
+        Assert.Equal(90, Convert.ToInt32(await ScalarAsync(db, "SELECT MaxAgeDays FROM auth.PasswordPolicy WHERE Id = 1;")));
+
+        async Task<bool> RequiredAsync() => (await _repo.GetUserByIdAsync(_operatorId))!.PasswordChangeRequired;
+        Assert.False(await RequiredAsync());
+
+        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET MustChangePassword = 1 WHERE LoginGUID = '{_operatorId}';");
+        Assert.True(await RequiredAsync());
+
+        // Changing the password clears the flag and restarts the expiry clock.
+        await _repo.UpdatePasswordHashAsync(_operatorId, "hash", rotateSecurityStamp: false);
+        Assert.False(await RequiredAsync());
+
+        // Older than the 90-day policy -> expired.
+        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET PasswordChangedAtUtc = DATEADD(day, -91, SYSUTCDATETIME()) WHERE LoginGUID = '{_operatorId}';");
+        Assert.True(await RequiredAsync());
+
+        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET PasswordNeverExpires = 1 WHERE LoginGUID = '{_operatorId}';");
+        Assert.False(await RequiredAsync());
+
+        // 0 days = passwords never expire.
+        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET PasswordNeverExpires = 0 WHERE LoginGUID = '{_operatorId}'; UPDATE auth.PasswordPolicy SET MaxAgeDays = 0;");
+        Assert.False(await RequiredAsync());
+
+        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET CannotChangePassword = 1 WHERE LoginGUID = '{_operatorId}';");
+        Assert.True((await _repo.GetUserByIdAsync(_operatorId))!.CannotChangePassword);
+        await ExecAsync(db, "UPDATE auth.PasswordPolicy SET MaxAgeDays = 90;");
+    }
+
+    [Fact]
     public async Task SessionLimit_DefaultsToOne_AndZeroIsStoredAsUnlimited()
     {
         Assert.Equal(new UserSessionLimit(1, "evict_oldest"), await _repo.GetUserSessionLimitAsync(_operatorId));

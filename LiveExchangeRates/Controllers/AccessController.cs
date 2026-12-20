@@ -30,7 +30,13 @@ public sealed class AccessController(
     public record Assignment(Guid UserId, int RoleId, string Scope, int ScopeId, bool Remove);
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    public record Reset(string CurrentPassword, string Code, string NewPassword);
+    public record Reset(string CurrentPassword, string Code, string NewPassword, bool MustChangePassword = true);
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public record AccountOptions(bool MustChangePassword, bool CannotChangePassword, bool PasswordNeverExpires);
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public record PasswordPolicyInput(int MaxAgeDays);
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public record Profile(string Username, string DisplayName);
@@ -654,8 +660,109 @@ COALESCE(CONVERT(nvarchar(36),@User),CONVERT(nvarchar(20),@Role)),@Detail,@Ip);"
             return StatusCode(403, new { ok = false, error = "Administrator password or authenticator code is invalid." });
         if (string.IsNullOrWhiteSpace(input.NewPassword) || input.NewPassword.Length < 10)
             return BadRequest(new { ok = false, error = "New password must be at least 10 characters." });
-        return await Mutate(actor, "PASSWORD_RESET", id, 0, @"UPDATE dbo.LoginUsers SET PasswordHashV2=@Hash,PendingTotp=NULL,PendingUntil=NULL,FailedLoginCount=0,LockoutEndUtc=NULL WHERE LoginGUID=@User;
-IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;", new { id }, ct, ("Hash", PasswordHasher.Hash(input.NewPassword)));
+        return await Mutate(actor, "PASSWORD_RESET", id, 0, @"UPDATE dbo.LoginUsers SET PasswordHashV2=@Hash,PendingTotp=NULL,PendingUntil=NULL,FailedLoginCount=0,LockoutEndUtc=NULL,
+    PasswordChangedAtUtc=SYSUTCDATETIME(),MustChangePassword=CASE WHEN CannotChangePassword=1 THEN 0 ELSE @Must END WHERE LoginGUID=@User;
+IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;", new { id, mustChangePassword = input.MustChangePassword }, ct, ("Hash", PasswordHasher.Hash(input.NewPassword)), ("Must", input.MustChangePassword));
+    }
+
+    [HttpGet("users/{id:guid}/account-options")]
+    public async Task<IActionResult> GetAccountOptions(Guid id, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        await using var cmd = Query(c, null, @"
+SELECT U.MustChangePassword, U.CannotChangePassword, U.PasswordNeverExpires, U.PasswordChangedAtUtc, ISNULL(P.MaxAgeDays, 0)
+FROM dbo.LoginUsers AS U LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
+WHERE U.LoginGUID = @User;", ("User", id));
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct)) return NotFound(new { ok = false, error = "Unknown user." });
+        DateTime? changedAt = r.IsDBNull(3) ? null : DateTime.SpecifyKind(r.GetDateTime(3), DateTimeKind.Utc);
+        var maxAge = r.GetInt32(4);
+        var neverExpires = r.GetBoolean(2) || r.GetBoolean(1);
+        DateTime? expiresAt = !neverExpires && maxAge > 0 && changedAt.HasValue ? changedAt.Value.AddDays(maxAge) : null;
+        return Ok(new
+        {
+            ok = true,
+            options = new AccountOptions(r.GetBoolean(0), r.GetBoolean(1), r.GetBoolean(2)),
+            passwordChangedAtUtc = changedAt,
+            passwordExpiresAtUtc = expiresAt,
+            maxAgeDays = maxAge
+        });
+    }
+
+    [HttpPut("users/{id:guid}/account-options")]
+    public async Task<IActionResult> SetAccountOptions(Guid id, AccountOptions input, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+        if (input.MustChangePassword && input.CannotChangePassword)
+            return BadRequest(new { ok = false, error = "\"User must change password\" and \"User cannot change password\" cannot both be ticked." });
+        if (actor.LoginGuid == id && (input.MustChangePassword || input.CannotChangePassword))
+            return BadRequest(new { ok = false, error = "Use My security to manage your own password." });
+
+        await using (var c = await db.CreateOpenWriteConnectionAsync(ct))
+        {
+            await using var tx = await c.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            await using var cmd = Query(c, tx, @"
+DECLARE @Before NVARCHAR(400) = (SELECT MustChangePassword AS mustChangePassword, CannotChangePassword AS cannotChangePassword, PasswordNeverExpires AS passwordNeverExpires
+    FROM dbo.LoginUsers WITH (UPDLOCK, HOLDLOCK) WHERE LoginGUID = @User FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+IF @Before IS NULL THROW 51000, 'Unknown user', 1;
+UPDATE dbo.LoginUsers SET MustChangePassword = @Must, CannotChangePassword = @Cannot, PasswordNeverExpires = @Never WHERE LoginGUID = @User;
+INSERT audit.ChangeLog(ActorLoginGUID, ActorUsername, Action, EntityType, EntityId, BeforeJson, AfterJson, IpAddress)
+VALUES(@Actor, @Name, N'USER_ACCOUNT_OPTIONS_UPDATED', N'USER', CONVERT(nvarchar(36), @User), @Before, @After, @Ip);",
+                ("User", id), ("Must", input.MustChangePassword), ("Cannot", input.CannotChangePassword), ("Never", input.PasswordNeverExpires),
+                ("Actor", actor.LoginGuid!.Value), ("Name", actor.Username ?? "unknown"),
+                ("After", JsonSerializer.Serialize(new { mustChangePassword = input.MustChangePassword, cannotChangePassword = input.CannotChangePassword, passwordNeverExpires = input.PasswordNeverExpires })),
+                ("Ip", AuthCookieHelper.GetClientIp(HttpContext) ?? ""));
+            try
+            {
+                await cmd.ExecuteNonQueryAsync(ct);
+                await tx.CommitAsync(ct);
+            }
+            catch (DbException)
+            {
+                return NotFound(new { ok = false, error = "Unknown user." });
+            }
+        }
+        return await GetAccountOptions(id, ct);
+    }
+
+    [HttpGet("password-policy")]
+    public async Task<IActionResult> GetPasswordPolicy(CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        await using var c = await db.CreateOpenConnectionAsync(ct);
+        await using var cmd = Query(c, null, "SELECT ISNULL((SELECT MaxAgeDays FROM auth.PasswordPolicy WHERE Id = 1), 0);");
+        return Ok(new { ok = true, maxAgeDays = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) });
+    }
+
+    [HttpPut("password-policy")]
+    public async Task<IActionResult> SetPasswordPolicy(PasswordPolicyInput input, CancellationToken ct)
+    {
+        if (!TryRequireHumanRoles(out var actor, out var denied, RoleNames.SuperAdmin))
+            return denied!;
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+        if (input.MaxAgeDays is < 0 or > 3650)
+            return BadRequest(new { ok = false, error = "Password expiry must be between 0 (never) and 3650 days." });
+
+        await using var c = await db.CreateOpenWriteConnectionAsync(ct);
+        await using var tx = await c.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        await using var cmd = Query(c, tx, @"
+DECLARE @Before INT = (SELECT MaxAgeDays FROM auth.PasswordPolicy WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1);
+IF @Before IS NULL INSERT INTO auth.PasswordPolicy (Id, MaxAgeDays, UpdatedBy) VALUES (1, @Days, @Actor);
+ELSE UPDATE auth.PasswordPolicy SET MaxAgeDays = @Days, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @Actor WHERE Id = 1;
+INSERT audit.ChangeLog(ActorLoginGUID, ActorUsername, Action, EntityType, EntityId, BeforeJson, AfterJson, IpAddress)
+VALUES(@Actor, @Name, N'PASSWORD_POLICY_UPDATED', N'POLICY', N'password',
+       CASE WHEN @Before IS NULL THEN NULL ELSE CONCAT(N'{""maxAgeDays"":', @Before, N'}') END,
+       CONCAT(N'{""maxAgeDays"":', @Days, N'}'), @Ip);",
+            ("Days", input.MaxAgeDays), ("Actor", actor.LoginGuid!.Value), ("Name", actor.Username ?? "unknown"),
+            ("Ip", AuthCookieHelper.GetClientIp(HttpContext) ?? ""));
+        await cmd.ExecuteNonQueryAsync(ct);
+        await tx.CommitAsync(ct);
+        return Ok(new { ok = true, maxAgeDays = input.MaxAgeDays });
     }
 
     [HttpPost("users/{id:guid}/totp/reset")]

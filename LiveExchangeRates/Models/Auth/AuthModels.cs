@@ -41,6 +41,8 @@ public sealed class PpsPrincipal
     public Guid? SessionId { get; init; }
     public string? CsrfToken { get; init; }
     public bool TotpEnabled { get; init; }
+    /// <summary>Must change password (flag set by an admin, or password expired) before using anything else.</summary>
+    public bool PasswordChangeRequired { get; init; }
 
     public Guid? DeviceId { get; init; }
     public string? DeviceName { get; init; }
@@ -122,7 +124,9 @@ public sealed record UserAuthRecord(
     IReadOnlyList<UserScopeEntry> Scopes,
     bool HasGlobalScope,
     IReadOnlySet<int> AllowedZoneIds,
-    IReadOnlySet<int> AllowedLocationIds, IReadOnlyList<Grant>? Grants=null);
+    IReadOnlySet<int> AllowedLocationIds, IReadOnlyList<Grant>? Grants=null,
+    bool PasswordChangeRequired = false,
+    bool CannotChangePassword = false);
 
 public sealed record SessionValidationResult(
     Guid SessionId,

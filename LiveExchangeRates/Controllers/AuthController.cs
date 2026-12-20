@@ -198,6 +198,7 @@ public sealed class AuthController : ControllerBase
         {
             ok = true,
             csrfToken,
+            passwordChangeRequired = user.PasswordChangeRequired,
             totpEnabled = user.TotpEnabled,
             totpEnrollmentRequired,
             capabilities = new
@@ -282,6 +283,7 @@ public sealed class AuthController : ControllerBase
             ok = true,
             authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
             csrfToken = principal.CsrfToken,
+            passwordChangeRequired = !principal.IsDevice && principal.PasswordChangeRequired,
             totpEnabled = principal.TotpEnabled,
             totpEnrollmentRequired,
             capabilities = new
@@ -514,6 +516,16 @@ public sealed class AuthController : ControllerBase
         if (user is null || !PasswordHasher.Verify(request.CurrentPassword, user.PasswordHashV2))
         {
             return Unauthorized(new { ok = false, error = "Current password is incorrect." });
+        }
+
+        if (user.CannotChangePassword)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { ok = false, code = "PASSWORD_CHANGE_NOT_ALLOWED", error = "Your account is not allowed to change its password. Contact an administrator." });
+        }
+
+        if (string.Equals(request.CurrentPassword, request.NewPassword, StringComparison.Ordinal))
+        {
+            return BadRequest(new { ok = false, error = "New password must be different from the current password." });
         }
 
         var newHash = PasswordHasher.Hash(request.NewPassword);

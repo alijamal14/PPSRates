@@ -25,8 +25,15 @@ public sealed partial class SqlAuthRepository : IAuthRepository
         cmd.CommandText = @"
 SELECT TOP 1 LoginGUID, LoginUser, LoginName, LocationsId, ISNULL(Status, 1) AS Status,
        PasswordHashV2, TotpSecretEnc, ISNULL(TotpEnabled, 0) AS TotpEnabled,
-       SecurityStamp, ISNULL(FailedLoginCount, 0) AS FailedLoginCount, LockoutEndUtc
+       SecurityStamp, ISNULL(FailedLoginCount, 0) AS FailedLoginCount, LockoutEndUtc,
+       CAST(CASE WHEN ISNULL(MustChangePassword, 0) = 1 THEN 1
+                 WHEN ISNULL(CannotChangePassword, 0) = 0 AND ISNULL(PasswordNeverExpires, 0) = 0
+                      AND ISNULL(P.MaxAgeDays, 0) > 0
+                      AND DATEADD(day, P.MaxAgeDays, ISNULL(PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
+                 ELSE 0 END AS bit) AS PasswordChangeRequired,
+       ISNULL(CannotChangePassword, 0) AS CannotChangePassword
 FROM dbo.LoginUsers
+LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
 WHERE LOWER(LTRIM(RTRIM(LoginUser))) = LOWER(LTRIM(RTRIM(@Username)));";
         AddParam(cmd, "@Username", username);
 
@@ -40,8 +47,15 @@ WHERE LOWER(LTRIM(RTRIM(LoginUser))) = LOWER(LTRIM(RTRIM(@Username)));";
         cmd.CommandText = @"
 SELECT TOP 1 LoginGUID, LoginUser, LoginName, LocationsId, ISNULL(Status, 1) AS Status,
        PasswordHashV2, TotpSecretEnc, ISNULL(TotpEnabled, 0) AS TotpEnabled,
-       SecurityStamp, ISNULL(FailedLoginCount, 0) AS FailedLoginCount, LockoutEndUtc
+       SecurityStamp, ISNULL(FailedLoginCount, 0) AS FailedLoginCount, LockoutEndUtc,
+       CAST(CASE WHEN ISNULL(MustChangePassword, 0) = 1 THEN 1
+                 WHEN ISNULL(CannotChangePassword, 0) = 0 AND ISNULL(PasswordNeverExpires, 0) = 0
+                      AND ISNULL(P.MaxAgeDays, 0) > 0
+                      AND DATEADD(day, P.MaxAgeDays, ISNULL(PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
+                 ELSE 0 END AS bit) AS PasswordChangeRequired,
+       ISNULL(CannotChangePassword, 0) AS CannotChangePassword
 FROM dbo.LoginUsers
+LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
 WHERE LoginGUID = @LoginGUID;";
         AddGuidParam(cmd, "@LoginGUID", loginGuid);
 
@@ -61,6 +75,8 @@ WHERE LoginGUID = @LoginGUID;";
         Guid securityStamp;
         int failedCount;
         DateTime? lockoutEndUtc;
+        bool passwordChangeRequired;
+        bool cannotChangePassword;
 
         await using (var r = await cmd.ExecuteReaderAsync(cancellationToken))
         {
@@ -80,6 +96,8 @@ WHERE LoginGUID = @LoginGUID;";
             securityStamp = r.GetGuid(8);
             failedCount = r.GetInt32(9);
             lockoutEndUtc = r.IsDBNull(10) ? null : DateTime.SpecifyKind(r.GetDateTime(10), DateTimeKind.Utc);
+            passwordChangeRequired = r.GetBoolean(11);
+            cannotChangePassword = r.GetBoolean(12);
         }
 
         var (roles, scopes, hasGlobal, zoneIds, locationIds) =
@@ -101,7 +119,9 @@ WHERE LoginGUID = @LoginGUID;";
             scopes,
             hasGlobal,
             zoneIds,
-            locationIds,await LoadGrants(conn,loginGuid,cancellationToken));
+            locationIds,await LoadGrants(conn,loginGuid,cancellationToken),
+            passwordChangeRequired,
+            cannotChangePassword);
     }
 
     private static async Task<(IReadOnlySet<string> Roles, IReadOnlyList<UserScopeEntry> Scopes, bool HasGlobal, IReadOnlySet<int> ZoneIds, IReadOnlySet<int> LocationIds)>
@@ -251,14 +271,21 @@ VALUES (@SessionId, @LoginGUID, @TokenHash, @CsrfToken, @SecurityStamp, @Expires
         string displayName;
         int? locationsId;
         bool totpEnabled;
+        bool passwordChangeRequired;
 
         await using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
 SELECT TOP 1 S.SessionId, S.LoginGUID, S.CsrfToken, S.ExpiresAtUtc, S.AbsoluteExpiresAtUtc,
-       U.LoginUser, U.LoginName, U.LocationsId, ISNULL(U.TotpEnabled, 0) AS TotpEnabled
+       U.LoginUser, U.LoginName, U.LocationsId, ISNULL(U.TotpEnabled, 0) AS TotpEnabled,
+       CAST(CASE WHEN ISNULL(U.MustChangePassword, 0) = 1 THEN 1
+                 WHEN ISNULL(U.CannotChangePassword, 0) = 0 AND ISNULL(U.PasswordNeverExpires, 0) = 0
+                      AND ISNULL(P.MaxAgeDays, 0) > 0
+                      AND DATEADD(day, P.MaxAgeDays, ISNULL(U.PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
+                 ELSE 0 END AS bit) AS PasswordChangeRequired
 FROM auth.Sessions AS S
 JOIN dbo.LoginUsers AS U ON S.LoginGUID = U.LoginGUID
+LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
 WHERE S.TokenHash = @TokenHash
   AND S.RevokedAtUtc IS NULL
   AND S.SecurityStamp = U.SecurityStamp
@@ -282,6 +309,7 @@ WHERE S.TokenHash = @TokenHash
             displayName = r.IsDBNull(6) ? username : r.GetString(6).Trim();
             locationsId = r.IsDBNull(7) ? null : r.GetInt32(7);
             totpEnabled = r.GetBoolean(8);
+            passwordChangeRequired = r.GetBoolean(9);
         }
 
         var nextSliding = slidingExpiresAtUtc <= absExpiresAtUtc ? slidingExpiresAtUtc : absExpiresAtUtc;
@@ -308,6 +336,7 @@ WHERE S.TokenHash = @TokenHash
             SessionId = sessionId,
             CsrfToken = csrfToken,
             TotpEnabled = totpEnabled,
+            PasswordChangeRequired = passwordChangeRequired,
             Grants = grants,
             Roles = roles,
             Scopes = scopes,
@@ -397,9 +426,9 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = rotateSecurityStamp
-            ? @"UPDATE dbo.LoginUsers SET PasswordHashV2 = @Hash, SecurityStamp = NEWID(), FailedLoginCount = 0, LockoutEndUtc = NULL WHERE LoginGUID = @LoginGUID;
+            ? @"UPDATE dbo.LoginUsers SET PasswordHashV2 = @Hash, PasswordChangedAtUtc = SYSUTCDATETIME(), MustChangePassword = 0, SecurityStamp = NEWID(), FailedLoginCount = 0, LockoutEndUtc = NULL WHERE LoginGUID = @LoginGUID;
                 UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;"
-            : "UPDATE dbo.LoginUsers SET PasswordHashV2 = @Hash, FailedLoginCount = 0, LockoutEndUtc = NULL WHERE LoginGUID = @LoginGUID;";
+            : "UPDATE dbo.LoginUsers SET PasswordHashV2 = @Hash, PasswordChangedAtUtc = SYSUTCDATETIME(), MustChangePassword = 0, FailedLoginCount = 0, LockoutEndUtc = NULL WHERE LoginGUID = @LoginGUID;";
         AddParam(cmd, "@Hash", passwordHashV2);
         AddGuidParam(cmd, "@LoginGUID", loginGuid);
         await cmd.ExecuteNonQueryAsync(cancellationToken);

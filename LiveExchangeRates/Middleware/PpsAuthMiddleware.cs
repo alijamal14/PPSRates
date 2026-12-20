@@ -56,6 +56,15 @@ public sealed class PpsAuthMiddleware
                         }
                     }
 
+                    // Until the password is changed, only "who am I", "change password" and "log out" work.
+                    if (validation.Principal.PasswordChangeRequired && !IsPasswordChangeAllowedPath(context.Request.Path))
+                    {
+                        context.Response.Headers.CacheControl = "private, no-store";
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await context.Response.WriteAsJsonAsync(new { ok = false, code = "PASSWORD_CHANGE_REQUIRED", passwordChangeRequired = true, error = "You must change your password before continuing." });
+                        return;
+                    }
+
                     AuthCookieHelper.SetPrincipal(context, validation.Principal);
                 }
             }
@@ -91,6 +100,13 @@ public sealed class PpsAuthMiddleware
 
     private static bool IsSafeMethod(string method) =>
         HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
+
+    private static bool IsPasswordChangeAllowedPath(PathString path) =>
+        !path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
+        path.Equals("/api/v1/auth/me", StringComparison.OrdinalIgnoreCase) ||
+        path.Equals("/api/v1/auth/password", StringComparison.OrdinalIgnoreCase) ||
+        path.Equals("/api/v1/auth/logout", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWithSegments("/api/v1/auth/login", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsCsrfExemptPath(PathString path) =>
         path.StartsWithSegments("/api/v1/auth/login", StringComparison.OrdinalIgnoreCase) ||
