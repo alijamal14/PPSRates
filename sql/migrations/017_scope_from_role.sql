@@ -31,11 +31,12 @@ WHERE EXISTS (SELECT 1 FROM auth.UserRoles AS UR JOIN auth.Roles AS R ON R.RoleI
               WHERE UR.LoginGUID = U.LoginGUID AND R.RoleName IN (N'SuperAdmin', N'Admin', N'Individual'));
 
 UPDATE @Derived SET LocationId = NULL WHERE ScopeType = N'ALL';
-DELETE FROM @Derived WHERE ScopeType = N'LOCATION' AND LocationId IS NULL;
 
+-- An Individual with no branch gets no scope until an admin picks one.
 DELETE FROM auth.UserScopes WHERE LoginGUID IN (SELECT LoginGUID FROM @Derived);
 INSERT INTO auth.UserScopes (LoginGUID, ScopeType, ZoneId, LocationId)
-SELECT LoginGUID, ScopeType, NULL, LocationId FROM @Derived;
+SELECT LoginGUID, ScopeType, NULL, LocationId FROM @Derived
+WHERE ScopeType = N'ALL' OR LocationId IS NOT NULL;
 
 -- Custom role grants become system-wide.
 DECLARE @Grants TABLE (LoginGUID UNIQUEIDENTIFIER NOT NULL, RoleId INT NOT NULL);
