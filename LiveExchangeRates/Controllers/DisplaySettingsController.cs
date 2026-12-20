@@ -186,6 +186,25 @@ public sealed class DisplaySettingsController : ControllerBase
             after.Remove("announcements");
             if(!System.Text.Json.Nodes.JsonNode.DeepEquals(before,after)) return StatusCode(403);
         }
+        if (!principal.IsInRole(RoleNames.SuperAdmin))
+        {
+            var existingRow = (await _authRepo.GetAllDisplaySettingsAsync(cancellationToken))
+                .FirstOrDefault(row => row.ScopeType == scopeType && row.ScopeId == request.ScopeId);
+            var beforeObj = System.Text.Json.Nodes.JsonNode.Parse(existingRow?.ConfigJson ?? "{}")!.AsObject();
+            var afterObj = System.Text.Json.Nodes.JsonNode.Parse(configJson)!.AsObject();
+            string[] superAdminOnlyKeys = ["showFooterCredit", "footerCreditText", "footerCreditPhone", "ppsSupportPhones"];
+            foreach (var protectedKey in superAdminOnlyKeys)
+            {
+                if (!System.Text.Json.Nodes.JsonNode.DeepEquals(beforeObj[protectedKey], afterObj[protectedKey]))
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden, new
+                    {
+                        ok = false,
+                        error = "Only SuperAdmin can change software-owner credit or support contact settings."
+                    });
+                }
+            }
+        }
         var revision = $"sql-{Guid.NewGuid():N}";
 
         var (statusCode, message, saved) = await _authRepo.UpsertDisplaySettingsAsync(
