@@ -548,10 +548,10 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
             if (doc?.Users is null) return map;
             foreach (var (k, v) in doc.Users)
             {
-                if (Guid.TryParse(k, out var gid) && v is not null && v.MaxSessions > 0)
+                if (Guid.TryParse(k, out var gid) && v is not null && v.MaxSessions >= 0)
                 {
                     var pol = string.Equals(v.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
-                    map[gid] = new UserSessionLimit(Math.Clamp(v.MaxSessions, 1, 20), pol);
+                    map[gid] = new UserSessionLimit(Math.Clamp(v.MaxSessions, 0, 20), pol);
                 }
             }
         }
@@ -562,7 +562,7 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
     public async Task<UserSessionLimit> GetUserSessionLimitAsync(Guid loginGuid, CancellationToken cancellationToken = default)
     {
         var all = await GetAllUserSessionLimitsAsync(cancellationToken);
-        return all.TryGetValue(loginGuid, out var lim) ? lim : new UserSessionLimit(0, "evict_oldest");
+        return all.TryGetValue(loginGuid, out var lim) ? lim : UserSessionLimit.Default;
     }
 
     public Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default) =>

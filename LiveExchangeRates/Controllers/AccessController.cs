@@ -388,8 +388,8 @@ SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND
                 createdAtUtc = DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
                 lastSeenAtUtc = DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
                 roles = rolesArr,
-                maxSessions = lim?.MaxSessions ?? 0,
-                sessionPolicy = lim?.Policy ?? "evict_oldest"
+                maxSessions = (lim ?? UserSessionLimit.Default).MaxSessions,
+                sessionPolicy = (lim ?? UserSessionLimit.Default).Policy
             });
         }
         await reader.NextResultAsync(ct); int totalActiveUsers = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;

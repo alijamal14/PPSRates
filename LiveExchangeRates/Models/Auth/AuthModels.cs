@@ -144,7 +144,11 @@ public sealed record LoginRequest(string Username, string Password, string? Totp
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 public sealed record ConfirmTotpRequest(string Code);
 public sealed record DisableTotpRequest(string CurrentPassword, string Code);
-public sealed record UserSessionLimit(int MaxSessions, string Policy);
+/// <summary>MaxSessions 0 = unlimited. Users with no saved limit get <see cref="Default"/>.</summary>
+public sealed record UserSessionLimit(int MaxSessions, string Policy)
+{
+    public static readonly UserSessionLimit Default = new(1, "evict_oldest");
+}
 public sealed record SessionLimitRequest(int MaxSessions, string Policy);
 
 public sealed record UserSessionSummary(

@@ -405,6 +405,18 @@ END");
     }
 
     [Fact]
+    public async Task SessionLimit_DefaultsToOne_AndZeroIsStoredAsUnlimited()
+    {
+        Assert.Equal(new UserSessionLimit(1, "evict_oldest"), await _repo.GetUserSessionLimitAsync(_operatorId));
+
+        await _repo.SetUserSessionLimitAsync(_operatorId, 0, "evict_oldest", _superAdminId);
+        Assert.Equal(0, (await _repo.GetUserSessionLimitAsync(_operatorId)).MaxSessions);
+
+        await _repo.SetUserSessionLimitAsync(_operatorId, 3, "block_new", _superAdminId);
+        Assert.Equal(new UserSessionLimit(3, "block_new"), await _repo.GetUserSessionLimitAsync(_operatorId));
+    }
+
+    [Fact]
     public async Task Migration015_MovesCompanyToTable_AndSuperAdminCanRename()
     {
         await using var db = new SqlConnection(_adminConnStr);

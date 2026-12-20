@@ -38,7 +38,7 @@ public interface IAuthRepository
     Task<(int RevokedCount, long Epoch)> RevokeOtherUserSessionsAsync(Guid loginGuid, Guid keepSessionId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     Task<long> DisableTotpAsync(Guid loginGuid, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     Task<Dictionary<Guid, UserSessionLimit>> GetAllUserSessionLimitsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new Dictionary<Guid, UserSessionLimit>());
-    Task<UserSessionLimit> GetUserSessionLimitAsync(Guid loginGuid, CancellationToken cancellationToken = default) => Task.FromResult(new UserSessionLimit(0, "evict_oldest"));
+    Task<UserSessionLimit> GetUserSessionLimitAsync(Guid loginGuid, CancellationToken cancellationToken = default) => Task.FromResult(UserSessionLimit.Default);
     Task SetUserSessionLimitAsync(Guid loginGuid, int maxSessions, string policy, Guid updatedBy, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     Task<(IReadOnlyList<Guid> EvictedSessionIds, long Epoch)> EvictOldestUserSessionsAsync(Guid loginGuid, int keepCount, CancellationToken cancellationToken = default) => Task.FromResult<(IReadOnlyList<Guid>, long)>(([], 1));
 

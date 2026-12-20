@@ -100,10 +100,10 @@ public sealed partial class SqlAuthRepository
                 {
                     foreach (var (k, v) in doc.Users)
                     {
-                        if (Guid.TryParse(k, out var gid) && v is not null && v.MaxSessions > 0)
+                        if (Guid.TryParse(k, out var gid) && v is not null && v.MaxSessions >= 0)
                         {
                             var pol = string.Equals(v.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
-                            map[gid] = new UserSessionLimit(Math.Clamp(v.MaxSessions, 1, 20), pol);
+                            map[gid] = new UserSessionLimit(Math.Clamp(v.MaxSessions, 0, 20), pol);
                         }
                     }
                 }
@@ -114,7 +114,7 @@ public sealed partial class SqlAuthRepository
             }
         }
 
-        if (newLimit is null || newLimit.MaxSessions <= 0)
+        if (newLimit is null)
         {
             if (!map.Remove(loginGuid))
             {
@@ -124,7 +124,7 @@ public sealed partial class SqlAuthRepository
         else
         {
             var pol = string.Equals(newLimit.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
-            map[loginGuid] = new UserSessionLimit(Math.Clamp(newLimit.MaxSessions, 1, 20), pol);
+            map[loginGuid] = new UserSessionLimit(Math.Clamp(newLimit.MaxSessions, 0, 20), pol);
         }
 
         var usersDict = map.ToDictionary(kv => kv.Key.ToString(), kv => new { maxSessions = kv.Value.MaxSessions, policy = kv.Value.Policy });
@@ -156,7 +156,8 @@ WHEN NOT MATCHED THEN
         CancellationToken cancellationToken = default)
     {
         var normalizedPolicy = string.Equals(policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
-        var targetLimit = maxSessions <= 0 ? null : new UserSessionLimit(Math.Clamp(maxSessions, 1, 20), normalizedPolicy);
+        // 0 is stored as an explicit "unlimited"; users with no saved entry get the default of 1.
+        var targetLimit = new UserSessionLimit(Math.Clamp(maxSessions, 0, 20), normalizedPolicy);
 
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
@@ -322,7 +323,7 @@ ORDER BY S.LastSeenAtUtc DESC;";
             }
         }
 
-        var sessionLimit = new UserSessionLimit(0, "evict_oldest");
+        var sessionLimit = UserSessionLimit.Default;
         await using (var limCmd = conn.CreateCommand())
         {
             limCmd.Transaction = tx;
@@ -333,10 +334,10 @@ ORDER BY S.LastSeenAtUtc DESC;";
                 try
                 {
                     var doc = JsonSerializer.Deserialize<SessionPolicyEnvelope>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if (doc?.Users is not null && doc.Users.TryGetValue(loginGuid.ToString(), out var entry) && entry is not null && entry.MaxSessions > 0)
+                    if (doc?.Users is not null && doc.Users.TryGetValue(loginGuid.ToString(), out var entry) && entry is not null && entry.MaxSessions >= 0)
                     {
                         var pol = string.Equals(entry.Policy, "block_new", StringComparison.OrdinalIgnoreCase) ? "block_new" : "evict_oldest";
-                        sessionLimit = new UserSessionLimit(Math.Clamp(entry.MaxSessions, 1, 20), pol);
+                        sessionLimit = new UserSessionLimit(Math.Clamp(entry.MaxSessions, 0, 20), pol);
                     }
                 }
                 catch { }
