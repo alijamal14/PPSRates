@@ -57,16 +57,17 @@ public sealed class AdminRestructureTests
     }
 
     [Fact]
-    public async Task PermissionsCatalogue_AllowsSuperAdminAndAuditor_DeniesOthers_AndExcludesSensitiveFields()
+    public async Task PermissionsCatalogue_AllowsSuperAdmin_DeniesOthers_AndExcludesSensitiveFields()
     {
         var repo = new FakeAdminAuthRepo();
-        foreach (var role in new[] { RoleNames.SuperAdmin, RoleNames.Auditor })
+        foreach (var role in new[] { RoleNames.SuperAdmin })
         {
             var ctrl = CreateAccessController(repo, MakePrincipal(role));
             var res = Assert.IsType<OkObjectResult>(await ctrl.PermissionsCatalogue(CancellationToken.None));
             var json = JsonSerializer.Serialize(res.Value);
             Assert.Contains("pricing.read", json);
-            Assert.Contains("BranchStaff", json);
+            Assert.Contains("Individual", json);
+            Assert.DoesNotContain("TreasuryAdmin", json);
             Assert.Contains("CustomDisabled", json);
             Assert.DoesNotContain("distinctAssigneeCount", json, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("sessionLimits", json, StringComparison.OrdinalIgnoreCase);
@@ -74,7 +75,7 @@ public sealed class AdminRestructureTests
             Assert.DoesNotContain("assignments", json, StringComparison.OrdinalIgnoreCase);
         }
 
-        foreach (var role in new[] { RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.DisplayEditor, RoleNames.BranchStaff })
+        foreach (var role in new[] { RoleNames.Admin, RoleNames.Individual })
         {
             var ctrl = CreateAccessController(repo, MakePrincipal(role));
             var denied = Assert.IsType<ObjectResult>(await ctrl.PermissionsCatalogue(CancellationToken.None));
@@ -90,9 +91,9 @@ public sealed class AdminRestructureTests
     }
 
     [Fact]
-    public async Task GetRoles_DeniesAuditor()
+    public async Task GetRoles_DeniesAdmin()
     {
-        var ctrl = CreateAccessController(new FakeAdminAuthRepo(), MakePrincipal(RoleNames.Auditor));
+        var ctrl = CreateAccessController(new FakeAdminAuthRepo(), MakePrincipal(RoleNames.Admin));
         var res = Assert.IsType<ObjectResult>(await ctrl.List(CancellationToken.None));
         Assert.Equal(403, res.StatusCode);
     }
@@ -113,8 +114,8 @@ public sealed class AdminRestructureTests
 
         var repo = new FakeAdminAuthRepo();
 
-        // TreasuryAdmin: pricing.write global = true, display.publish global = false
-        var treasury = MakePrincipal(RoleNames.TreasuryAdmin);
+        // Admin: pricing.write global = true, display.publish global = false
+        var treasury = MakePrincipal(RoleNames.Admin);
         var zCtrl = new ZoneSettingsController(ratesRepo, store, displayOpts, dbOpts, repo)
         {
             ControllerContext = new ControllerContext { HttpContext = WithPrincipal(treasury) }
@@ -130,8 +131,8 @@ public sealed class AdminRestructureTests
         var pubDenied = Assert.IsType<StatusCodeResult>(await dCtrl.Upsert(new("GLOBAL", 0, new { showTicker = true }), CancellationToken.None));
         Assert.Equal(403, pubDenied.StatusCode);
 
-        // BranchStaff alone: cannot pair TVs
-        var branchStaff = MakePrincipal(RoleNames.BranchStaff);
+        // Individual alone: cannot pair TVs
+        var branchStaff = MakePrincipal(RoleNames.Individual);
         var pCtrl = new DevicePairingController(
             repo,
             MakeEpochTracker(),
@@ -172,7 +173,7 @@ public sealed class AdminRestructureTests
         var ctrlMissing = CreateAccessController(repo, admin);
         var r428 = Assert.IsType<ObjectResult>(await ctrlMissing.UpdateUserAccess(
             targetId,
-            new UpdateUserAccessRequest([RoleNames.Auditor], [new("ALL", null, null)], null, []),
+            new UpdateUserAccessRequest([RoleNames.Admin], [new("ALL", null, null)], null, []),
             CancellationToken.None));
         Assert.Equal(428, r428.StatusCode);
 
@@ -183,7 +184,7 @@ public sealed class AdminRestructureTests
             ctrlBad.HttpContext.Request.Headers.IfMatch = bad;
             var r400 = Assert.IsType<BadRequestObjectResult>(await ctrlBad.UpdateUserAccess(
                 targetId,
-                new UpdateUserAccessRequest([RoleNames.Auditor], [new("ALL", null, null)], null, []),
+                new UpdateUserAccessRequest([RoleNames.Admin], [new("ALL", null, null)], null, []),
                 CancellationToken.None));
             Assert.Equal(400, r400.StatusCode);
         }
@@ -195,7 +196,7 @@ public sealed class AdminRestructureTests
         };
         var legacy428 = Assert.IsType<ObjectResult>(await dirCtrl.UpdateUserRolesAndScopes(
             targetId,
-            new UpdateUserRolesScopesRequest(null, 1, [RoleNames.Auditor], [new("ALL", null, null)]),
+            new UpdateUserRolesScopesRequest(null, 1, [RoleNames.Admin], [new("ALL", null, null)]),
             CancellationToken.None));
         Assert.Equal(428, legacy428.StatusCode);
         Assert.Contains("CLIENT_RELOAD_REQUIRED", JsonSerializer.Serialize(legacy428.Value));

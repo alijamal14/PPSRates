@@ -206,21 +206,16 @@ public sealed class ZoneSettingsController : ControllerBase
         if (isWrite)
         {
             if (principal.CanManageZonePricing(zoneId)) return true;
-            denied = principal.IsInRole(RoleNames.ZoneManager)
-                ? NotFound(new { ok = false, error = $"Unknown zone {zoneId}." })
-                : Forbid();
+            denied = Forbid();
             return false;
         }
 
-        if (principal.Allows("pricing.read",zoneId) || principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor) ||
-            (principal.IsInRole(RoleNames.ZoneManager) && principal.CanManageZonePricing(zoneId)))
+        if (principal.Allows("pricing.read",zoneId) || principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin))
         {
             return true;
         }
 
-        denied = principal.IsInRole(RoleNames.ZoneManager)
-            ? NotFound(new { ok = false, error = $"Unknown zone {zoneId}." })
-            : Forbid();
+        denied = Forbid();
         return false;
     }
 

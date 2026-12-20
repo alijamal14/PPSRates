@@ -122,7 +122,6 @@ public sealed class DevicePairingController : ControllerBase
                 device.Name,
                 device.LocationId,
                 device.ZoneId,
-                device.DisplayType,
                 device.Status
             }
         });
@@ -137,7 +136,7 @@ public sealed class DevicePairingController : ControllerBase
         {
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
-        if (!principal.Has("devices.pair") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        if (!principal.Has("devices.pair") && !principal.IsInRole(RoleNames.SuperAdmin))
         {
             return Forbid();
         }
@@ -159,9 +158,9 @@ public sealed class DevicePairingController : ControllerBase
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
 
-        if (request is null || request.LocationId <= 0 || request.ZoneId <= 0 || string.IsNullOrWhiteSpace(request.DisplayType))
+        if (request is null || request.LocationId <= 0 || request.ZoneId <= 0)
         {
-            return BadRequest(new { ok = false, error = "LocationId, ZoneId, and DisplayType are required." });
+            return BadRequest(new { ok = false, error = "LocationId and ZoneId are required." });
         }
 
         if (!principal.Allows("devices.pair",request.ZoneId,request.LocationId) && !principal.CanManageDeviceLocation(request.LocationId, request.ZoneId))
@@ -212,13 +211,13 @@ public sealed class DevicePairingController : ControllerBase
         {
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
-        if (!principal.Has("devices.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.Auditor))
+        if (!principal.Has("devices.read") && !principal.IsInRole(RoleNames.SuperAdmin))
         {
             return Forbid();
         }
 
         var all = await _authRepo.GetDevicesAsync(_options.DeviceStaleAlertMinutes, cancellationToken);
-        var filtered = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor) || principal.HasGlobalScope
+        var filtered = principal.IsInRole(RoleNames.SuperAdmin) || principal.HasGlobalScope
             ? all
             : all.Where(d => principal.Allows("devices.read",d.ZoneId,d.LocationId) || principal.CanManageDeviceLocation(d.LocationId, d.ZoneId)).ToArray();
 
@@ -234,12 +233,12 @@ public sealed class DevicePairingController : ControllerBase
         {
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
-        if (!principal.Has("devices.revoke") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        if (!principal.Has("devices.revoke") && !principal.IsInRole(RoleNames.SuperAdmin))
         {
             return Forbid();
         }
 
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin))
+        if (!principal.IsInRole(RoleNames.SuperAdmin))
         {
             var devices = await _authRepo.GetDevicesAsync(_options.DeviceStaleAlertMinutes, cancellationToken);
             var target = devices.FirstOrDefault(d => d.DeviceId == deviceId);

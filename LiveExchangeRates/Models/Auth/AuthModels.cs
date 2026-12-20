@@ -4,22 +4,20 @@ namespace LiveExchangeRates.Models.Auth;
 
 public static class RoleNames
 {
+    /// <summary>Developer-level full access across PCE.</summary>
     public const string SuperAdmin = "SuperAdmin";
-    public const string TreasuryAdmin = "TreasuryAdmin";
-    public const string ZoneManager = "ZoneManager";
-    public const string DisplayEditor = "DisplayEditor";
-    public const string BranchStaff = "BranchStaff";
+    /// <summary>Changes rates for all zones.</summary>
+    public const string Admin = "Admin";
+    /// <summary>Separate user who sees one branch's display feed (LOCATION scope).</summary>
+    public const string Individual = "Individual";
+    /// <summary>In-memory identity of a paired TV; not a database role.</summary>
     public const string DisplayDevice = "DisplayDevice";
-    public const string Auditor = "Auditor";
 
     public static readonly string[] AllHumanRoles =
     [
         SuperAdmin,
-        TreasuryAdmin,
-        ZoneManager,
-        DisplayEditor,
-        BranchStaff,
-        Auditor
+        Admin,
+        Individual
     ];
 }
 
@@ -48,7 +46,6 @@ public sealed class PpsPrincipal
     public string? DeviceName { get; init; }
     public int? DeviceLocationId { get; init; }
     public int? DeviceZoneId { get; init; }
-    public string? DeviceDisplayType { get; init; }
 
     public IReadOnlySet<string> Roles { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public IReadOnlyList<UserScopeEntry> Scopes { get; init; } = [];
@@ -72,7 +69,7 @@ public sealed class PpsPrincipal
             return DeviceZoneId == zoneId;
         }
 
-        if (HasGlobalScope || IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor))
+        if (HasGlobalScope || IsInRole(RoleNames.SuperAdmin, RoleNames.Admin))
         {
             return true;
         }
@@ -87,37 +84,23 @@ public sealed class PpsPrincipal
     {
         if (Allows("pricing.write",zoneId)) return true;
         if (IsDevice) return false;
-        if (IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin)) return true;
-        if (IsInRole(RoleNames.ZoneManager))
-        {
-            return HasGlobalScope || HasExplicitZone(zoneId);
-        }
+        if (IsInRole(RoleNames.SuperAdmin, RoleNames.Admin)) return true;
         return false;
     }
 
     public bool CanManageDeviceLocation(int locationId, int zoneId)
     {
         if (IsDevice) return false;
-        if (IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin)) return true;
-        if (IsInRole(RoleNames.ZoneManager))
-        {
-            return HasGlobalScope || AllowedLocationIds.Contains(locationId) || Scopes.Any(s => s.ScopeType=="ZONE" && s.ZoneId==zoneId);
-        }
-        return false;
+        return IsInRole(RoleNames.SuperAdmin);
     }
 
     public bool CanEditDisplaySettings(string scopeType, int scopeId)
     {
         if (Allows("display.publish",scopeType=="ZONE"?scopeId:0,scopeType=="LOCATION"?scopeId:0)) return true;
         if (IsDevice) return false;
-        if (IsInRole(RoleNames.SuperAdmin, RoleNames.DisplayEditor))
+        if (IsInRole(RoleNames.SuperAdmin))
         {
             return true;
-        }
-        if (IsInRole(RoleNames.ZoneManager))
-        {
-            return string.Equals(scopeType, "ZONE", StringComparison.OrdinalIgnoreCase) && HasExplicitZone(scopeId)
-                || string.Equals(scopeType, "LOCATION", StringComparison.OrdinalIgnoreCase) && AllowedLocationIds.Contains(scopeId);
         }
         return false;
     }
@@ -152,7 +135,6 @@ public sealed record DeviceAuthRecord(
     string Name,
     int LocationId,
     int ZoneId,
-    string DisplayType,
     string Status,
     DateTime PairedAtUtc,
     DateTime? LastSeenAtUtc,
@@ -178,7 +160,6 @@ public sealed record StartPairingRequest(string? RequestedName, Guid? DeviceId, 
 public sealed record ApprovePairingRequest(
     int LocationId,
     int ZoneId,
-    string DisplayType,
     string? DeviceName,
     Guid? ExistingDeviceId);
 
@@ -186,7 +167,6 @@ public sealed record LocationZoneBinding(
     int LocationId,
     int ZoneId,
     string ZoneName,
-    string DisplayType,
     bool IsPrimary = false,
     int ActiveDeviceCount = 0,
     int RevokedDeviceCount = 0);
@@ -201,13 +181,13 @@ public sealed record LocationSummary(
     bool PrimaryLinkLocked = true,
     bool HasPrimaryInconsistency = false);
 
-public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, string DisplayType, int Status = 1);
+public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, int Status = 1);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpsertLocationRequest(int? Id, string Location, string Company, int? PrimaryZoneId, int Status);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record AssignLocationZoneRequest(int ZoneId, string? DisplayType = null, int? ExpectedZoneId = null);
+public sealed record AssignLocationZoneRequest(int ZoneId, int? ExpectedZoneId = null);
 
 public sealed record AdminUserSummary(
     Guid LoginGuid,
@@ -256,7 +236,6 @@ public sealed record DevicePairingSummary(
     string Status,
     int? LocationId,
     int? ZoneId,
-    string? DisplayType,
     DateTime CreatedAtUtc,
     DateTime ExpiresAtUtc);
 
@@ -267,7 +246,6 @@ public sealed record DeviceSummary(
     string LocationName,
     int ZoneId,
     string ZoneName,
-    string DisplayType,
     string Status,
     DateTime PairedAtUtc,
     DateTime? LastSeenAtUtc,
@@ -393,10 +371,10 @@ public sealed record OperationResult(
     long? NewEpoch = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record CreateZoneRequest(string ZoneName, string DisplayType, int Status = 1, int? CopyFromZoneId = null);
+public sealed record CreateZoneRequest(string ZoneName, int Status = 1, int? CopyFromZoneId = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record UpdateZoneRequest(string ZoneName, string? DisplayType = null, int Status = 1);
+public sealed record UpdateZoneRequest(string ZoneName, int Status = 1);
 
 public sealed record ZoneMutationResult(
     int StatusCode,

@@ -1393,12 +1393,12 @@ DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
     {
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT ZoneID, ISNULL(ZoneName, N''), DisplayType, ISNULL(Status, 1) FROM dbo.Zones ORDER BY ZoneID;";
+        cmd.CommandText = "SELECT ZoneID, ISNULL(ZoneName, N''), ISNULL(Status, 1) FROM dbo.Zones ORDER BY ZoneID;";
         var list = new List<ZoneCatalogItem>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await r.ReadAsync(cancellationToken))
         {
-            list.Add(new ZoneCatalogItem(r.GetInt32(0), r.GetString(1).Trim(), r.GetString(2).Trim(), r.GetInt32(3)));
+            list.Add(new ZoneCatalogItem(r.GetInt32(0), r.GetString(1).Trim(), r.GetInt32(2)));
         }
         return list;
     }
@@ -1428,16 +1428,16 @@ DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
         await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
         try
         {
-            string? displayType;
+            bool zoneExists;
             await using (var zCmd = conn.CreateCommand())
             {
                 zCmd.Transaction = tx;
-                zCmd.CommandText = "SELECT DisplayType FROM dbo.Zones WITH (HOLDLOCK) WHERE ZoneID = @ZoneId;";
+                zCmd.CommandText = "SELECT 1 FROM dbo.Zones WITH (HOLDLOCK) WHERE ZoneID = @ZoneId;";
                 AddIntParam(zCmd, "@ZoneId", primaryZoneId);
-                displayType = await zCmd.ExecuteScalarAsync(cancellationToken) as string;
+                zoneExists = await zCmd.ExecuteScalarAsync(cancellationToken) is not null;
             }
 
-            if (string.IsNullOrWhiteSpace(displayType))
+            if (!zoneExists)
             {
                 await tx.RollbackAsync(cancellationToken);
                 return new CreateBranchResult(400, "UNKNOWN_PRIMARY_ZONE", $"Zone #{primaryZoneId} does not exist.");
@@ -1480,14 +1480,13 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
             await using (var insLink = conn.CreateCommand())
             {
                 insLink.Transaction = tx;
-                insLink.CommandText = "INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocId, @ZoneId, @Dt);";
+                insLink.CommandText = "INSERT INTO dbo.LocationZones (LocationId, ZoneId) VALUES (@LocId, @ZoneId);";
                 AddIntParam(insLink, "@LocId", locId);
                 AddIntParam(insLink, "@ZoneId", primaryZoneId);
-                AddParam(insLink, "@Dt", displayType.Trim());
                 await insLink.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            var afterJson = JsonSerializer.Serialize(new { locId, location = cleanName, company = cleanCompany, primaryZoneId, displayType = displayType.Trim(), status = request.Status == 0 ? 0 : 1 });
+            var afterJson = JsonSerializer.Serialize(new { locId, location = cleanName, company = cleanCompany, primaryZoneId, status = request.Status == 0 ? 0 : 1 });
             await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "LOCATION_CREATED", "LOCATION", locId.ToString(CultureInfo.InvariantCulture), null, afterJson, ipAddress, null, cancellationToken);
             await tx.CommitAsync(cancellationToken);
 
@@ -1527,41 +1526,31 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
 
             // A branch has at most one link, so this is the row a change replaces.
             int? currentZoneId = null;
-            string? currentDisplayType = null;
             await using (var curCmd = conn.CreateCommand())
             {
                 curCmd.Transaction = tx;
-                curCmd.CommandText = "SELECT ZoneId, DisplayType FROM dbo.LocationZones WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId;";
+                curCmd.CommandText = "SELECT ZoneId FROM dbo.LocationZones WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId;";
                 AddIntParam(curCmd, "@LocationId", locationId);
                 await using var reader = await curCmd.ExecuteReaderAsync(cancellationToken);
                 if (await reader.ReadAsync(cancellationToken))
                 {
                     currentZoneId = reader.GetInt32(0);
-                    currentDisplayType = reader.GetString(1).Trim();
                 }
             }
 
-            string? targetDisplayType;
+            bool targetExists;
             await using (var zCmd = conn.CreateCommand())
             {
                 zCmd.Transaction = tx;
-                zCmd.CommandText = "SELECT DisplayType FROM dbo.Zones WITH (HOLDLOCK) WHERE ZoneID = @ZoneId;";
+                zCmd.CommandText = "SELECT 1 FROM dbo.Zones WITH (HOLDLOCK) WHERE ZoneID = @ZoneId;";
                 AddIntParam(zCmd, "@ZoneId", request.ZoneId);
-                targetDisplayType = (await zCmd.ExecuteScalarAsync(cancellationToken) as string)?.Trim();
+                targetExists = await zCmd.ExecuteScalarAsync(cancellationToken) is not null;
             }
 
-            if (string.IsNullOrEmpty(targetDisplayType))
+            if (!targetExists)
             {
                 await tx.RollbackAsync(cancellationToken);
                 return new BranchLinkResult(400, "INVALID_ZONE", $"Zone #{request.ZoneId} does not exist.");
-            }
-
-            // The zone decides the display type; a supplied type must agree with it.
-            if (!string.IsNullOrWhiteSpace(request.DisplayType)
-                && !string.Equals(request.DisplayType.Trim(), targetDisplayType, StringComparison.OrdinalIgnoreCase))
-            {
-                await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(400, "INVALID_ZONE_TYPE", $"Zone #{request.ZoneId} is a {targetDisplayType} zone.");
             }
 
             if (currentZoneId is null)
@@ -1570,11 +1559,10 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
                 {
                     ins.Transaction = tx;
                     ins.CommandText = @"
-INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @DisplayType);
+INSERT INTO dbo.LocationZones (LocationId, ZoneId) VALUES (@LocationId, @ZoneId);
 UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
                     AddIntParam(ins, "@LocationId", locationId);
                     AddIntParam(ins, "@ZoneId", request.ZoneId);
-                    AddParam(ins, "@DisplayType", targetDisplayType);
                     await ins.ExecuteNonQueryAsync(cancellationToken);
                 }
 
@@ -1587,7 +1575,7 @@ UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
                     "LOCATION",
                     locationId.ToString(CultureInfo.InvariantCulture),
                     null,
-                    JsonSerializer.Serialize(new { zoneId = request.ZoneId, displayType = targetDisplayType }),
+                    JsonSerializer.Serialize(new { zoneId = request.ZoneId }),
                     ipAddress,
                     null,
                     cancellationToken);
@@ -1620,27 +1608,19 @@ UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
                 return new BranchLinkResult(409, "STALE_BRANCH_LINK", "Another change modified this branch's zone. Reload and review before changing it.");
             }
 
-            var displayTypeChanges = !string.Equals(currentDisplayType, targetDisplayType, StringComparison.OrdinalIgnoreCase);
-            if (displayTypeChanges && await LinkHasDeviceOrPairingReferenceAsync(conn, tx, locationId, currentZoneId.Value, cancellationToken))
-            {
-                await tx.RollbackAsync(cancellationToken);
-                return new BranchLinkResult(409, "DISPLAY_TYPE_CHANGE_BLOCKED", "TVs or pending pairings use this branch's zone, so its display type cannot change.");
-            }
-
             // The device FK cascades the ZoneId change to auth.Devices (see migration 013).
             await using (var upd = conn.CreateCommand())
             {
                 upd.Transaction = tx;
                 upd.CommandText = @"
-UPDATE dbo.LocationZones SET ZoneId = @NewZoneId, DisplayType = @DisplayType WHERE LocationId = @LocationId AND ZoneId = @OldZoneId;
+UPDATE dbo.LocationZones SET ZoneId = @NewZoneId WHERE LocationId = @LocationId AND ZoneId = @OldZoneId;
 UPDATE dbo.Locations SET ZoneId = @NewZoneId WHERE Id = @LocationId;
-UPDATE auth.DevicePairings SET ZoneId = @NewZoneId, DisplayType = @DisplayType WHERE LocationId = @LocationId AND ZoneId = @OldZoneId AND Status IN (N'PENDING', N'APPROVED');
+UPDATE auth.DevicePairings SET ZoneId = @NewZoneId WHERE LocationId = @LocationId AND ZoneId = @OldZoneId AND Status IN (N'PENDING', N'APPROVED');
 IF EXISTS (SELECT 1 FROM auth.Devices WHERE LocationId = @LocationId AND ZoneId = @NewZoneId)
     UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;";
                 AddIntParam(upd, "@LocationId", locationId);
                 AddIntParam(upd, "@OldZoneId", currentZoneId.Value);
                 AddIntParam(upd, "@NewZoneId", request.ZoneId);
-                AddParam(upd, "@DisplayType", targetDisplayType);
                 await upd.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -1652,8 +1632,8 @@ IF EXISTS (SELECT 1 FROM auth.Devices WHERE LocationId = @LocationId AND ZoneId 
                 "LOCATION_ZONE_CHANGED",
                 "LOCATION",
                 locationId.ToString(CultureInfo.InvariantCulture),
-                JsonSerializer.Serialize(new { zoneId = currentZoneId.Value, displayType = currentDisplayType }),
-                JsonSerializer.Serialize(new { zoneId = request.ZoneId, displayType = targetDisplayType }),
+                JsonSerializer.Serialize(new { zoneId = currentZoneId.Value }),
+                JsonSerializer.Serialize(new { zoneId = request.ZoneId }),
                 ipAddress,
                 null,
                 cancellationToken);
@@ -1678,24 +1658,6 @@ IF EXISTS (SELECT 1 FROM auth.Devices WHERE LocationId = @LocationId AND ZoneId 
         CancellationToken cancellationToken = default)
         => Task.FromResult(new BranchLinkResult(409, "BRANCH_ZONE_REQUIRED", "A branch must keep exactly one zone. Change its zone instead."));
 
-    private static async Task<bool> LinkHasDeviceOrPairingReferenceAsync(
-        DbConnection conn,
-        DbTransaction tx,
-        int locationId,
-        int zoneId,
-        CancellationToken ct)
-    {
-        await using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = @"
-SELECT
-    (SELECT COUNT(1) FROM auth.Devices WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId AND ZoneId = @ZoneId)
-  + (SELECT COUNT(1) FROM auth.DevicePairings WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId AND ZoneId = @ZoneId AND Status IN (N'PENDING', N'APPROVED'));";
-        AddIntParam(cmd, "@LocationId", locationId);
-        AddIntParam(cmd, "@ZoneId", zoneId);
-        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) > 0;
-    }
-
     public async Task<ZoneMutationResult> CreateZoneAsync(
         CreateZoneRequest request,
         Guid? actorGuid,
@@ -1708,7 +1670,6 @@ SELECT
         sp.CommandText = "admin.CreateZone";
         sp.CommandType = CommandType.StoredProcedure;
         AddParam(sp, "@ZoneName", request.ZoneName.Trim());
-        AddParam(sp, "@DisplayType", request.DisplayType.Trim().ToUpperInvariant());
         AddIntParam(sp, "@Status", request.Status == 0 ? 0 : 1);
         AddNullableIntParam(sp, "@CopyFromZoneId", request.CopyFromZoneId);
         AddNullableGuidParam(sp, "@ActorLoginGUID", actorGuid);
@@ -1732,8 +1693,7 @@ SELECT
         var zone = new ZoneCatalogItem(
             r.GetInt32(3),
             r.GetString(4).Trim(),
-            r.GetString(5).Trim(),
-            r.GetInt32(6));
+            r.GetInt32(5));
         return new ZoneMutationResult(200, code, message, zone);
     }
 
@@ -1751,7 +1711,6 @@ SELECT
         sp.CommandType = CommandType.StoredProcedure;
         AddIntParam(sp, "@ZoneId", zoneId);
         AddParam(sp, "@ZoneName", request.ZoneName.Trim());
-        AddParam(sp, "@DisplayType", string.IsNullOrWhiteSpace(request.DisplayType) ? null : request.DisplayType.Trim().ToUpperInvariant());
         AddIntParam(sp, "@Status", request.Status == 0 ? 0 : 1);
         AddNullableGuidParam(sp, "@ActorLoginGUID", actorGuid);
         AddParam(sp, "@ActorUsername", actorUsername);
@@ -1774,8 +1733,7 @@ SELECT
         var zone = new ZoneCatalogItem(
             r.GetInt32(3),
             r.GetString(4).Trim(),
-            r.GetString(5).Trim(),
-            r.GetInt32(6));
+            r.GetInt32(5));
         return new ZoneMutationResult(200, code, message, zone);
     }
 

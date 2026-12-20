@@ -666,7 +666,7 @@ VALUES (@PairingId, @Code, @DeviceId, @RequestedName, 'PENDING', @ExpiresAtUtc);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
 SELECT P.Status, P.IssuedTokenPlain, P.DeviceId, P.ExpiresAtUtc,
-       D.Name, D.LocationId, D.ZoneId, D.DisplayType, D.Status AS DeviceStatus, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
+       D.Name, D.LocationId, D.ZoneId, D.Status AS DeviceStatus, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
 FROM auth.DevicePairings AS P
 LEFT JOIN auth.Devices AS D ON P.DeviceId = D.DeviceId
 WHERE P.PairingId = @PairingId;";
@@ -698,10 +698,9 @@ WHERE P.PairingId = @PairingId;";
                     r.GetInt32(5),
                     r.GetInt32(6),
                     r.GetString(7),
-                    r.GetString(8),
-                    DateTime.SpecifyKind(r.GetDateTime(9), DateTimeKind.Utc),
-                    r.IsDBNull(10) ? null : DateTime.SpecifyKind(r.GetDateTime(10), DateTimeKind.Utc),
-                    r.IsDBNull(11) ? null : r.GetString(11));
+                    DateTime.SpecifyKind(r.GetDateTime(8), DateTimeKind.Utc),
+                    r.IsDBNull(9) ? null : DateTime.SpecifyKind(r.GetDateTime(9), DateTimeKind.Utc),
+                    r.IsDBNull(10) ? null : r.GetString(10));
             }
         }
 
@@ -734,7 +733,7 @@ WHERE P.PairingId = @PairingId;";
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-SELECT PairingId, Code, DeviceId, RequestedName, Status, LocationId, ZoneId, DisplayType, CreatedAtUtc, ExpiresAtUtc
+SELECT PairingId, Code, DeviceId, RequestedName, Status, LocationId, ZoneId, CreatedAtUtc, ExpiresAtUtc
 FROM auth.DevicePairings
 WHERE Status IN ('PENDING', 'APPROVED')
   AND ExpiresAtUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME())
@@ -751,9 +750,8 @@ ORDER BY CreatedAtUtc DESC;";
                 r.GetString(4),
                 r.IsDBNull(5) ? null : r.GetInt32(5),
                 r.IsDBNull(6) ? null : r.GetInt32(6),
-                r.IsDBNull(7) ? null : r.GetString(7),
-                DateTime.SpecifyKind(r.GetDateTime(8), DateTimeKind.Utc),
-                DateTime.SpecifyKind(r.GetDateTime(9), DateTimeKind.Utc)));
+                DateTime.SpecifyKind(r.GetDateTime(7), DateTimeKind.Utc),
+                DateTime.SpecifyKind(r.GetDateTime(8), DateTimeKind.Utc)));
         }
         return list;
     }
@@ -820,7 +818,7 @@ ORDER BY CreatedAtUtc DESC;";
                 }
             }
 
-            // Ensure LocationZones binding exists or validate matching Zone+DisplayType
+            // The branch must exist and belong to the requested zone.
             string locationName;
             string zoneName;
             await using (var checkCmd = conn.CreateCommand())
@@ -829,16 +827,15 @@ ORDER BY CreatedAtUtc DESC;";
                 checkCmd.CommandText = @"
 SELECT L.Location, Z.ZoneName
 FROM dbo.Locations AS L
-JOIN dbo.Zones AS Z ON Z.ZoneID = @ZoneId AND Z.DisplayType = @DisplayType
+JOIN dbo.Zones AS Z ON Z.ZoneID = @ZoneId
 WHERE L.Id = @LocationId;";
                 AddIntParam(checkCmd, "@LocationId", request.LocationId);
                 AddIntParam(checkCmd, "@ZoneId", request.ZoneId);
-                AddParam(checkCmd, "@DisplayType", request.DisplayType.Trim());
                 await using var cr = await checkCmd.ExecuteReaderAsync(cancellationToken);
                 if (!await cr.ReadAsync(cancellationToken))
                 {
                     await tx.RollbackAsync(cancellationToken);
-                    return (false, "LocationId + ZoneId + DisplayType combination does not exist.", null);
+                    return (false, "LocationId + ZoneId combination does not exist.", null);
                 }
 
                 locationName = cr.IsDBNull(0) ? $"Location {request.LocationId}" : cr.GetString(0).Trim();
@@ -850,12 +847,11 @@ WHERE L.Id = @LocationId;";
             {
                 binding.Transaction = tx;
                 binding.CommandText = @"SELECT COUNT(*) FROM dbo.LocationZones WITH (HOLDLOCK)
-WHERE LocationId=@Loc AND ZoneId=@Zone AND DisplayType=@Type";
+WHERE LocationId=@Loc AND ZoneId=@Zone";
                 AddIntParam(binding,"@Loc",request.LocationId);
                 AddIntParam(binding,"@Zone",request.ZoneId);
-                AddParam(binding,"@Type",request.DisplayType.Trim());
                 if ((int)(await binding.ExecuteScalarAsync(cancellationToken))! == 0)
-                    return (false,"Assign this screen type and zone to the branch first.",null);
+                    return (false,"This zone is not the branch's zone.",null);
             }
 
             var targetDeviceId = request.ExistingDeviceId ?? pairingDeviceId ?? Guid.NewGuid();
@@ -881,21 +877,20 @@ WHERE DeviceId=@Id AND (LocationId<>@Loc OR ZoneId<>@Zone)";
 IF EXISTS (SELECT 1 FROM auth.Devices WHERE DeviceId = @DeviceId)
 BEGIN
     UPDATE auth.Devices
-    SET Name = @Name, LocationId = @LocationId, ZoneId = @ZoneId, DisplayType = @DisplayType,
+    SET Name = @Name, LocationId = @LocationId, ZoneId = @ZoneId,
         AppliedRevision = NULL, AppVersion = NULL, HeartbeatAtUtc = NULL,
         TokenHash = @TokenHash, Status = 'ACTIVE', PairedBy = @PairedBy, PairedAtUtc = SYSUTCDATETIME()
     WHERE DeviceId = @DeviceId;
 END
 ELSE
 BEGIN
-    INSERT INTO auth.Devices (DeviceId, Name, LocationId, ZoneId, DisplayType, TokenHash, Status, PairedBy)
-    VALUES (@DeviceId, @Name, @LocationId, @ZoneId, @DisplayType, @TokenHash, 'ACTIVE', @PairedBy);
+    INSERT INTO auth.Devices (DeviceId, Name, LocationId, ZoneId, TokenHash, Status, PairedBy)
+    VALUES (@DeviceId, @Name, @LocationId, @ZoneId, @TokenHash, 'ACTIVE', @PairedBy);
 END";
                 AddGuidParam(devCmd, "@DeviceId", targetDeviceId);
                 AddParam(devCmd, "@Name", deviceName);
                 AddIntParam(devCmd, "@LocationId", request.LocationId);
                 AddIntParam(devCmd, "@ZoneId", request.ZoneId);
-                AddParam(devCmd, "@DisplayType", request.DisplayType.Trim());
                 AddBytesParam(devCmd, "@TokenHash", tokenHash);
                 AddGuidParam(devCmd, "@PairedBy", approvedBy);
                 await devCmd.ExecuteNonQueryAsync(cancellationToken);
@@ -910,7 +905,6 @@ SET DeviceId = @DeviceId,
     Status = 'APPROVED',
     LocationId = @LocationId,
     ZoneId = @ZoneId,
-    DisplayType = @DisplayType,
     ApprovedBy = @ApprovedBy,
     ApprovedAtUtc = SYSUTCDATETIME(),
     IssuedTokenPlain = @IssuedToken
@@ -919,13 +913,12 @@ WHERE PairingId = @PairingId;";
                 AddGuidParam(updPair, "@DeviceId", targetDeviceId);
                 AddIntParam(updPair, "@LocationId", request.LocationId);
                 AddIntParam(updPair, "@ZoneId", request.ZoneId);
-                AddParam(updPair, "@DisplayType", request.DisplayType.Trim());
                 AddGuidParam(updPair, "@ApprovedBy", approvedBy);
                 AddParam(updPair, "@IssuedToken", plainToken);
                 await updPair.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            var afterJson = JsonSerializer.Serialize(new { deviceId = targetDeviceId, deviceName, request.LocationId, request.ZoneId, request.DisplayType });
+            var afterJson = JsonSerializer.Serialize(new { deviceId = targetDeviceId, deviceName, request.LocationId, request.ZoneId });
             await InsertAuditAsync(conn, tx, approvedBy, approvedByUsername, "DEVICE_PAIRED", "DEVICE", targetDeviceId.ToString(), null, afterJson, ipAddress, null, cancellationToken);
 
             await tx.CommitAsync(cancellationToken);
@@ -937,7 +930,6 @@ WHERE PairingId = @PairingId;";
                 locationName,
                 request.ZoneId,
                 zoneName,
-                request.DisplayType.Trim(),
                 "ACTIVE",
                 DateTime.UtcNow,
                 null,
@@ -958,7 +950,7 @@ WHERE PairingId = @PairingId;";
         await using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
-SELECT TOP 1 DeviceId, Name, LocationId, ZoneId, DisplayType, Status, PairedAtUtc, LastSeenAtUtc, LastIp
+SELECT TOP 1 DeviceId, Name, LocationId, ZoneId, Status, PairedAtUtc, LastSeenAtUtc, LastIp
 FROM auth.Devices
 WHERE TokenHash = @TokenHash AND Status = 'ACTIVE';";
             AddBytesParam(cmd, "@TokenHash", tokenHash);
@@ -974,10 +966,9 @@ WHERE TokenHash = @TokenHash AND Status = 'ACTIVE';";
                 r.GetInt32(2),
                 r.GetInt32(3),
                 r.GetString(4),
-                r.GetString(5),
-                DateTime.SpecifyKind(r.GetDateTime(6), DateTimeKind.Utc),
-                r.IsDBNull(7) ? null : DateTime.SpecifyKind(r.GetDateTime(7), DateTimeKind.Utc),
-                r.IsDBNull(8) ? null : r.GetString(8));
+                DateTime.SpecifyKind(r.GetDateTime(5), DateTimeKind.Utc),
+                r.IsDBNull(6) ? null : DateTime.SpecifyKind(r.GetDateTime(6), DateTimeKind.Utc),
+                r.IsDBNull(7) ? null : r.GetString(7));
         }
 
         // Throttle SQL LastSeenAtUtc updates to at most once every 30s
@@ -1012,7 +1003,7 @@ WHERE TokenHash = @TokenHash AND Status = 'ACTIVE';";
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
 SELECT D.DeviceId, D.Name, D.LocationId, ISNULL(L.Location, ''), D.ZoneId, ISNULL(Z.ZoneName, ''),
-       D.DisplayType, D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
+       D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
 FROM auth.Devices AS D
 LEFT JOIN dbo.Locations AS L ON D.LocationId = L.Id
 LEFT JOIN dbo.Zones AS Z ON D.ZoneId = Z.ZoneID
@@ -1023,9 +1014,9 @@ ORDER BY D.Status ASC, D.PairedAtUtc DESC;";
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await r.ReadAsync(cancellationToken))
         {
-            var lastSeen = r.IsDBNull(9) ? (DateTime?)null : DateTime.SpecifyKind(r.GetDateTime(9), DateTimeKind.Utc);
-            var pairedAt = DateTime.SpecifyKind(r.GetDateTime(8), DateTimeKind.Utc);
-            var status = r.GetString(7);
+            var lastSeen = r.IsDBNull(8) ? (DateTime?)null : DateTime.SpecifyKind(r.GetDateTime(8), DateTimeKind.Utc);
+            var pairedAt = DateTime.SpecifyKind(r.GetDateTime(7), DateTimeKind.Utc);
+            var status = r.GetString(6);
             var isStale = status == "ACTIVE" && ((lastSeen ?? pairedAt) < now.AddMinutes(-Math.Max(1, staleAlertMinutes)));
 
             list.Add(new DeviceSummary(
@@ -1035,15 +1026,14 @@ ORDER BY D.Status ASC, D.PairedAtUtc DESC;";
                 r.GetString(3).Trim(),
                 r.GetInt32(4),
                 r.GetString(5).Trim(),
-                r.GetString(6).Trim(),
                 status,
                 pairedAt,
                 lastSeen,
-                r.IsDBNull(10) ? null : r.GetString(10),
+                r.IsDBNull(9) ? null : r.GetString(9),
                 isStale,
+                r.IsDBNull(10) ? null : r.GetString(10),
                 r.IsDBNull(11) ? null : r.GetString(11),
-                r.IsDBNull(12) ? null : r.GetString(12),
-                r.IsDBNull(13) ? null : DateTime.SpecifyKind(r.GetDateTime(13), DateTimeKind.Utc)));
+                r.IsDBNull(12) ? null : DateTime.SpecifyKind(r.GetDateTime(12), DateTimeKind.Utc)));
         }
         return list;
     }
@@ -1340,7 +1330,7 @@ GROUP BY LocationId, ZoneId;";
         await using (var zCmd = conn.CreateCommand())
         {
             zCmd.CommandText = @"
-SELECT LZ.LocationId, LZ.ZoneId, ISNULL(Z.ZoneName, ''), LZ.DisplayType
+SELECT LZ.LocationId, LZ.ZoneId, ISNULL(Z.ZoneName, '')
 FROM dbo.LocationZones AS LZ
 JOIN dbo.Zones AS Z ON LZ.ZoneId = Z.ZoneID
 ORDER BY LZ.LocationId, LZ.ZoneId;";
@@ -1353,7 +1343,7 @@ ORDER BY LZ.LocationId, LZ.ZoneId;";
                 {
                     deviceCounts.TryGetValue((locId, zoneId), out var counts);
                     var isPrimary = entry.PrimaryZoneId.HasValue && entry.PrimaryZoneId.Value == zoneId;
-                    entry.Zones.Add(new LocationZoneBinding(locId, zoneId, zr.GetString(2).Trim(), zr.GetString(3).Trim(), isPrimary, counts.Active, counts.Revoked));
+                    entry.Zones.Add(new LocationZoneBinding(locId, zoneId, zr.GetString(2).Trim(), isPrimary, counts.Active, counts.Revoked));
                 }
             }
         }
@@ -1420,13 +1410,11 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
                 await using var syncCmd = conn.CreateCommand();
                 syncCmd.Transaction = tx;
                 syncCmd.CommandText = @"
-DECLARE @Dt NVARCHAR(100);
-SELECT @Dt = DisplayType FROM dbo.Zones WHERE ZoneID = @ZoneId;
-IF @Dt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId)
+IF EXISTS (SELECT 1 FROM dbo.Zones WHERE ZoneID = @ZoneId) AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId)
 BEGIN
-    INSERT INTO dbo.LocationZones (LocationId, ZoneId, DisplayType) VALUES (@LocationId, @ZoneId, @Dt);
+    INSERT INTO dbo.LocationZones (LocationId, ZoneId) VALUES (@LocationId, @ZoneId);
 END
-ELSE IF @Dt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId)
+ELSE IF EXISTS (SELECT 1 FROM dbo.Zones WHERE ZoneID = @ZoneId) AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId)
 BEGIN
     THROW 50020, N'Use Change zone to move a branch to another zone.', 1;
 END";

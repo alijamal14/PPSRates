@@ -50,13 +50,13 @@ public sealed class AdminDirectoryController : ControllerBase
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
 
-        if (!principal.Has("devices.read") && !principal.Has("display.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager, RoleNames.DisplayEditor, RoleNames.Auditor))
+        if (!principal.Has("devices.read") && !principal.Has("display.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin))
         {
             return Forbid();
         }
 
         var all = await _authRepo.GetLocationsAsync(cancellationToken);
-        var isGlobalReader = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.DisplayEditor, RoleNames.Auditor) || principal.HasGlobalScope;
+        var isGlobalReader = principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin) || principal.HasGlobalScope;
         var filtered = isGlobalReader
             ? all
             : all.Where(l => principal.AllowedLocationIds.Contains(l.Id)
@@ -156,9 +156,9 @@ public sealed class AdminDirectoryController : ControllerBase
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
         if (ReadOnlyPausedResult() is { } paused) return paused;
 
-        if (request is null || string.IsNullOrWhiteSpace(request.ZoneName) || string.IsNullOrWhiteSpace(request.DisplayType))
+        if (request is null || string.IsNullOrWhiteSpace(request.ZoneName))
         {
-            return BadRequest(new { ok = false, error = "ZoneName and DisplayType are required." });
+            return BadRequest(new { ok = false, error = "ZoneName is required." });
         }
 
         var res = await _authRepo.CreateZoneAsync(request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
@@ -237,7 +237,7 @@ public sealed class AdminDirectoryController : ControllerBase
         Response.Headers.CacheControl = "private, no-store";
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Auditor)) return Forbid();
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
 
         var users = await _authRepo.GetUsersAsync(cancellationToken);
         return Ok(new { ok = true, readOnly = _options.AdminAccessReadOnly, users, availableRoles = RoleNames.AllHumanRoles });
@@ -351,7 +351,7 @@ public sealed class AdminDirectoryController : ControllerBase
         Response.Headers.CacheControl = "private, no-store";
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
-        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor)) return Forbid();
+        if (!principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin)) return Forbid();
 
         var entries = await _authRepo.GetAuditLogAsync(limit, entityType, cancellationToken);
         return Ok(new { ok = true, entries });

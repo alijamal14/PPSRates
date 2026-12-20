@@ -192,7 +192,7 @@ public sealed class AuthController : ControllerBase
         await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "LOGIN_SUCCESS", "SESSION", sessionId.ToString(), null, null, ip, null, cancellationToken);
 
         var totpEnrollmentRequired = !user.TotpEnabled &&
-            (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.TreasuryAdmin));
+            (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Admin));
 
         return Ok(new
         {
@@ -202,7 +202,7 @@ public sealed class AuthController : ControllerBase
             totpEnrollmentRequired,
             capabilities = new
             {
-                adminAccessReadOnly = _options.AdminAccessReadOnly && (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Auditor)),
+                adminAccessReadOnly = _options.AdminAccessReadOnly && (user.Roles.Contains(RoleNames.SuperAdmin)),
                 permanentUserDeletion = _options.AllowPermanentUserDeletion && user.Roles.Contains(RoleNames.SuperAdmin)
             },
             principal = new
@@ -275,7 +275,7 @@ public sealed class AuthController : ControllerBase
         }
 
         var totpEnrollmentRequired = !principal.IsDevice && !principal.TotpEnabled &&
-            principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin);
+            principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin);
 
         return Ok(new
         {
@@ -286,7 +286,7 @@ public sealed class AuthController : ControllerBase
             totpEnrollmentRequired,
             capabilities = new
             {
-                adminAccessReadOnly = !principal.IsDevice && _options.AdminAccessReadOnly && principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Auditor),
+                adminAccessReadOnly = !principal.IsDevice && _options.AdminAccessReadOnly && principal.IsInRole(RoleNames.SuperAdmin),
                 permanentUserDeletion = !principal.IsDevice && _options.AllowPermanentUserDeletion && principal.IsInRole(RoleNames.SuperAdmin)
             },
             principal = new
@@ -299,7 +299,6 @@ public sealed class AuthController : ControllerBase
                 deviceName = principal.DeviceName,
                 deviceLocationId = principal.DeviceLocationId,
                 deviceZoneId = principal.DeviceZoneId,
-                deviceDisplayType = principal.DeviceDisplayType,
                 roles = principal.Roles.OrderBy(r => r).ToArray(),
                 grants = principal.Grants,
                 scopes = principal.Scopes,
@@ -451,7 +450,7 @@ public sealed class AuthController : ControllerBase
 
         if (!user.TotpEnabled)
         {
-            return Ok(new { ok = true, totpEnabled = false, totpEnrollmentRequired = user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.TreasuryAdmin) });
+            return Ok(new { ok = true, totpEnabled = false, totpEnrollmentRequired = user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Admin) });
         }
 
         var secret = _totpService.UnprotectSecret(user.TotpSecretEnc);
@@ -487,7 +486,7 @@ public sealed class AuthController : ControllerBase
         }
 
         await _authRepo.WriteAuditAsync(user.LoginGuid, user.Username, "TOTP_DISABLED", "USER", user.LoginGuid.ToString(), null, null, AuthCookieHelper.GetClientIp(HttpContext), null, cancellationToken);
-        var totpEnrollmentRequired = user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.TreasuryAdmin);
+        var totpEnrollmentRequired = user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Admin);
         return Ok(new { ok = true, totpEnabled = false, totpEnrollmentRequired });
     }
 

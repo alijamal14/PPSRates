@@ -92,7 +92,7 @@ public sealed class AccessController(
     public async Task<IActionResult> Events([FromQuery] string? entity, [FromQuery] string? search,
         [FromQuery] int offset, [FromQuery] int size, [FromQuery] bool oldest, CancellationToken ct)
     {
-        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Auditor, RoleNames.TreasuryAdmin))
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Admin))
             return denied!;
         if (offset < 0 || size is not (10 or 25 or 50 or 100)) return BadRequest();
         await using var c = await db.CreateOpenConnectionAsync(ct);
@@ -124,7 +124,7 @@ ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY",
     [HttpGet("permissions")]
     public async Task<IActionResult> PermissionsCatalogue(CancellationToken ct)
     {
-        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Auditor))
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
             return denied!;
 
         var customRoles = await auth.GetCustomRolesCatalogAsync(includeDistinctCounts: false, ct);
@@ -143,11 +143,11 @@ ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY",
             }).ToArray(),
             adminPages = new[]
             {
-                new { id = "users", label = "Users", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } },
+                new { id = "users", label = "Users", allowedRoles = new[] { RoleNames.SuperAdmin }, readOnlyFor = Array.Empty<string>() },
                 new { id = "roles", label = "Roles", allowedRoles = new[] { RoleNames.SuperAdmin }, readOnlyFor = Array.Empty<string>() },
-                new { id = "permissions", label = "Permissions", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } },
-                new { id = "branches", label = "Branches", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } },
-                new { id = "zones", label = "Zones", allowedRoles = new[] { RoleNames.SuperAdmin, RoleNames.Auditor }, readOnlyFor = new[] { RoleNames.Auditor } }
+                new { id = "permissions", label = "Permissions", allowedRoles = new[] { RoleNames.SuperAdmin }, readOnlyFor = Array.Empty<string>() },
+                new { id = "branches", label = "Branches", allowedRoles = new[] { RoleNames.SuperAdmin }, readOnlyFor = Array.Empty<string>() },
+                new { id = "zones", label = "Zones", allowedRoles = new[] { RoleNames.SuperAdmin }, readOnlyFor = Array.Empty<string>() }
             }
         });
     }
@@ -336,7 +336,7 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
     [HttpGet("security-overview")]
     public async Task<IActionResult> SecurityOverview(CancellationToken ct)
     {
-        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.Auditor))
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Admin))
             return denied!;
 
         var limits = await auth.GetAllUserSessionLimitsAsync(ct);
@@ -420,7 +420,7 @@ SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND
     [HttpGet("ip-bans")]
     public async Task<IActionResult> ListIpBans(CancellationToken ct)
     {
-        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Auditor))
+        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
             return denied!;
 
         var bans = await ipBan.ListAsync(ct);
