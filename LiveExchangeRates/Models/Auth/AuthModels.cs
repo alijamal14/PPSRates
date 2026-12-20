@@ -23,6 +23,26 @@ public static class RoleNames
 
 public sealed record UserScopeEntry(string ScopeType, int? ZoneId, int? LocationId);
 
+/// <summary>
+/// Scope is no longer chosen by hand: it follows from the built-in role.
+/// SuperAdmin / Admin are system-wide (ALL); Individual is limited to the user's own branch.
+/// </summary>
+public static class RoleScopeRules
+{
+    /// <summary>Returns the scopes a user gets for these roles, or null when an Individual has no branch.</summary>
+    public static IReadOnlyList<UserScopeEntry>? Derive(IEnumerable<string> roles, int? locationsId)
+    {
+        if (roles.Any(r => r is RoleNames.SuperAdmin or RoleNames.Admin))
+            return [new UserScopeEntry("ALL", null, null)];
+        return locationsId is > 0 ? [new UserScopeEntry("LOCATION", null, locationsId)] : null;
+    }
+
+    /// <summary>Custom role grants apply system-wide.</summary>
+    public static IReadOnlyList<UserCustomGrantInput> GlobalGrants(IEnumerable<UserCustomGrantInput> grants) =>
+        grants.Select(g => g with { Scope = "ALL", ScopeId = 0 })
+              .DistinctBy(g => g.RoleId).ToList();
+}
+
 public record Grant(string Permission, string Scope, int Id);
 
 public sealed class PpsPrincipal

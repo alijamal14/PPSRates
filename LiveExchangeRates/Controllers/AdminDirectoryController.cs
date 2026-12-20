@@ -273,13 +273,6 @@ public sealed class AdminDirectoryController : ControllerBase
         return Ok(new { ok = true, readOnly = _options.AdminAccessReadOnly, users, availableRoles = RoleNames.AllHumanRoles });
     }
 
-    private static bool ValidScopes(IReadOnlyList<UserScopeEntry>? scopes) =>
-        scopes != null && scopes.All(s => s is
-            { ScopeType: "ALL", ZoneId: null, LocationId: null } or
-            { ScopeType: "ZONE", ZoneId: > 0, LocationId: null } or
-            { ScopeType: "LOCATION", LocationId: > 0, ZoneId: null }) &&
-        (!scopes.Any(s => s.ScopeType == "ALL") || scopes.Count == 1);
-
     [HttpPost("users")]
     public async Task<IActionResult> CreateUser([FromBody] CreateUserRequest? request, CancellationToken cancellationToken)
     {
@@ -298,8 +291,11 @@ public sealed class AdminDirectoryController : ControllerBase
             return BadRequest(new { ok = false, error = "Password must be at least 10 characters long." });
         }
 
-        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r)))
-            return BadRequest(new { ok = false, error = "Choose a built-in role and deliberate scope before creating an account." });
+        if (request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r)))
+            return BadRequest(new { ok = false, error = "Choose a built-in role before creating an account." });
+        var derived = RoleScopeRules.Derive(request.Roles, request.LocationsId);
+        if (derived is null) return BadRequest(new { ok = false, error = "Individual users need a branch." });
+        request = request with { Scopes = derived };
 
         var hash = PasswordHasher.Hash(request.Password);
         var (ok, error, user) = await _authRepo.CreateUserAsync(request, hash, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
@@ -337,9 +333,12 @@ public sealed class AdminDirectoryController : ControllerBase
             return BadRequest(new { ok = false, code = "MALFORMED_ETAG", error = "Supply a single strong If-Match ETag header." });
         }
 
-        if (!ValidScopes(request.Scopes) || request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r))
+        if (request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r))
             || request.Status is not (0 or 1))
-            return BadRequest(new { ok = false, error = "Invalid role, scope, or status." });
+            return BadRequest(new { ok = false, error = "Invalid role or status." });
+        var derived = RoleScopeRules.Derive(request.Roles, request.LocationsId);
+        if (derived is null) return BadRequest(new { ok = false, error = "Individual users need a branch." });
+        request = request with { Scopes = derived };
 
         var res = await _authRepo.UpdateUserRolesLegacyAsync(
             loginGuid,
