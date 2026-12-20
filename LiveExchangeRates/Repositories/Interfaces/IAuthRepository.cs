@@ -60,6 +60,14 @@ public interface IAuthRepository
 
     Task<IReadOnlyList<DevicePairingSummary>> GetPendingPairingsAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>Rejects a pending pairing request. Returns false if it is missing or no longer pending.</summary>
+    Task<bool> RejectPairingAsync(
+        Guid pairingId,
+        Guid rejectedBy,
+        string rejectedByUsername,
+        string? ipAddress,
+        CancellationToken cancellationToken = default);
+
     Task<(bool Ok, string? Error, DeviceSummary? Device)> ApprovePairingAsync(
         Guid pairingId,
         ApprovePairingRequest request,

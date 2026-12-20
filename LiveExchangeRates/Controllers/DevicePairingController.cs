@@ -189,6 +189,33 @@ public sealed class DevicePairingController : ControllerBase
         return Ok(new { ok = true, device });
     }
 
+    [HttpPost("pair/{pairingId:guid}/reject")]
+    public async Task<IActionResult> RejectPairing(Guid pairingId, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice || !principal.LoginGuid.HasValue)
+        {
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        }
+        // A pending request has no branch yet, so this matches who can see the pending list.
+        if (!principal.Has("devices.pair") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.TreasuryAdmin, RoleNames.ZoneManager))
+        {
+            return Forbid();
+        }
+
+        var rejected = await _authRepo.RejectPairingAsync(
+            pairingId,
+            principal.LoginGuid.Value,
+            principal.Username ?? "unknown",
+            AuthCookieHelper.GetClientIp(HttpContext),
+            cancellationToken);
+
+        return rejected
+            ? Ok(new { ok = true, pairingId, status = "REJECTED" })
+            : NotFound(new { ok = false, error = "Pairing request not found or no longer pending." });
+    }
+
     public record Heartbeat(string Revision, string Version);
 
     [HttpPost("heartbeat")]

@@ -473,6 +473,20 @@ WHERE Action = N'USER_ROLE_REMOVED' AND EntityId = '{_operatorId}'
     }
 
     [Fact]
+    public async Task RejectPairing_RemovesPendingRequest_AndCannotBeRepeatedOrApproved()
+    {
+        var pairing = await _repo.StartDevicePairingAsync("Unwanted TV", null, DateTime.UtcNow.AddMinutes(10));
+
+        Assert.True(await _repo.RejectPairingAsync(pairing.PairingId, _superAdminId, "SPCE_SUPER", "127.0.0.1"));
+
+        Assert.DoesNotContain(await _repo.GetPendingPairingsAsync(), p => p.PairingId == pairing.PairingId);
+        Assert.Equal("REJECTED", (await _repo.PollDevicePairingAsync(pairing.PairingId)).Status);
+        Assert.False(await _repo.RejectPairingAsync(pairing.PairingId, _superAdminId, "SPCE_SUPER", "127.0.0.1"));
+        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(1, 1, "LOCATION-DISPLAY", "TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
+        Assert.False(approved.Ok);
+    }
+
+    [Fact]
     public async Task CustomRoles_StringAggCatalog_SucceedsWithoutTypeMismatch()
     {
         var created = await _repo.SaveCustomRoleAsync(
