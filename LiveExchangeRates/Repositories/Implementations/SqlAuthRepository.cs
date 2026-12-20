@@ -1324,7 +1324,12 @@ WHERE ScopeType = @ScopeType AND ScopeId = @ScopeId;";
 
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT Id, ISNULL(Location, ''), ISNULL(Company, ''), ZoneId, ISNULL(Status, 1) FROM dbo.Locations ORDER BY Id;";
+            cmd.CommandText = @"
+SELECT L.Id, ISNULL(L.Location, ''), ISNULL(C.Name, ''), L.ZoneId, ISNULL(L.Status, 1)
+FROM dbo.Locations AS L
+LEFT JOIN dbo.Zones AS Z ON Z.ZoneID = L.ZoneId
+LEFT JOIN dbo.Companies AS C ON C.CompanyId = Z.CompanyId
+ORDER BY L.Id;";
             await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
             while (await r.ReadAsync(cancellationToken))
             {
@@ -1402,11 +1407,10 @@ ORDER BY LZ.LocationId, LZ.ZoneId;";
                 upCmd.Transaction = tx;
                 upCmd.CommandText = @"
 UPDATE dbo.Locations
-SET Location = @Location, Company = @Company, ZoneId = @ZoneId, Status = @Status
+SET Location = @Location, ZoneId = @ZoneId, Status = @Status
 WHERE Id = @Id;";
                 AddIntParam(upCmd, "@Id", locId);
                 AddParam(upCmd, "@Location", request.Location.Trim());
-                AddParam(upCmd, "@Company", request.Company.Trim());
                 AddNullableIntParam(upCmd, "@ZoneId", request.PrimaryZoneId);
                 AddIntParam(upCmd, "@Status", request.Status);
                 await upCmd.ExecuteNonQueryAsync(cancellationToken);
@@ -1421,11 +1425,10 @@ WHERE Id = @Id;";
                 await using var insCmd = conn.CreateCommand();
                 insCmd.Transaction = tx;
                 insCmd.CommandText = @"
-INSERT INTO dbo.Locations (Id, Location, Company, ZoneId, CreatedOn, Status)
-VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
+INSERT INTO dbo.Locations (Id, Location, ZoneId, CreatedOn, Status)
+VALUES (@Id, @Location, @ZoneId, SYSUTCDATETIME(), @Status);";
                 AddIntParam(insCmd, "@Id", locId);
                 AddParam(insCmd, "@Location", request.Location.Trim());
-                AddParam(insCmd, "@Company", request.Company.Trim());
                 AddNullableIntParam(insCmd, "@ZoneId", request.PrimaryZoneId);
                 AddIntParam(insCmd, "@Status", request.Status);
                 await insCmd.ExecuteNonQueryAsync(cancellationToken);
@@ -1449,7 +1452,7 @@ END";
                 await syncCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            var afterJson = JsonSerializer.Serialize(new { locId, request.Location, request.Company, request.PrimaryZoneId, request.Status });
+            var afterJson = JsonSerializer.Serialize(new { locId, request.Location, request.PrimaryZoneId, request.Status });
             await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "LOCATION_UPSERTED", "LOCATION", locId.ToString(CultureInfo.InvariantCulture), null, afterJson, ipAddress, null, cancellationToken);
             await tx.CommitAsync(cancellationToken);
 
@@ -1739,6 +1742,96 @@ VALUES (@Guid, @ScopeType, @ZoneId, @LocationId);";
     {
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
         await InsertAuditAsync(conn, null, actorGuid, actorUsername, action, entityType, entityId, beforeJson, afterJson, ipAddress, correlationId, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<CompanySummary>> GetCompaniesAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
+        return await ReadCompaniesAsync(conn, null, null, cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<CompanySummary>> ReadCompaniesAsync(DbConnection conn, DbTransaction? tx, int? companyId, CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText = @"
+SELECT C.CompanyId, C.Name, C.Status, (SELECT COUNT(1) FROM dbo.Zones AS Z WHERE Z.CompanyId = C.CompanyId)
+FROM dbo.Companies AS C
+WHERE @Id IS NULL OR C.CompanyId = @Id
+ORDER BY C.CompanyId;";
+        AddNullableIntParam(cmd, "@Id", companyId);
+        var list = new List<CompanySummary>();
+        await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await r.ReadAsync(cancellationToken))
+        {
+            list.Add(new CompanySummary(r.GetInt32(0), r.GetString(1), r.GetInt32(2), r.GetInt32(3)));
+        }
+        return list;
+    }
+
+    public async Task<UpdateCompanyResult> UpdateCompanyAsync(int companyId, UpdateCompanyRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
+    {
+        var name = (request.Name ?? string.Empty).Trim();
+        if (name.Length == 0 || name.Length > 200)
+        {
+            return new UpdateCompanyResult(400, "INVALID_NAME", "Company name is required and must be 200 characters or fewer.");
+        }
+
+        await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        try
+        {
+            string? before;
+            await using (var get = conn.CreateCommand())
+            {
+                get.Transaction = tx;
+                get.CommandText = "SELECT Name FROM dbo.Companies WITH (UPDLOCK, HOLDLOCK) WHERE CompanyId = @Id;";
+                AddIntParam(get, "@Id", companyId);
+                before = await get.ExecuteScalarAsync(cancellationToken) as string;
+            }
+            if (before is null)
+            {
+                await tx.RollbackAsync(cancellationToken);
+                return new UpdateCompanyResult(404, "NOT_FOUND", $"Company #{companyId} does not exist.");
+            }
+
+            await using (var dup = conn.CreateCommand())
+            {
+                dup.Transaction = tx;
+                dup.CommandText = "SELECT COUNT(1) FROM dbo.Companies WHERE CompanyId <> @Id AND LOWER(Name) = LOWER(@Name);";
+                AddIntParam(dup, "@Id", companyId);
+                AddParam(dup, "@Name", name);
+                if (Convert.ToInt32(await dup.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0)
+                {
+                    await tx.RollbackAsync(cancellationToken);
+                    return new UpdateCompanyResult(409, "DUPLICATE_COMPANY", $"Company '{name}' already exists.");
+                }
+            }
+
+            if (!string.Equals(before, name, StringComparison.Ordinal))
+            {
+                await using (var up = conn.CreateCommand())
+                {
+                    up.Transaction = tx;
+                    up.CommandText = "UPDATE dbo.Companies SET Name = @Name, UpdatedOn = SYSUTCDATETIME() WHERE CompanyId = @Id;";
+                    AddIntParam(up, "@Id", companyId);
+                    AddParam(up, "@Name", name);
+                    await up.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "COMPANY_UPDATED", "COMPANY", companyId.ToString(CultureInfo.InvariantCulture),
+                    JsonSerializer.Serialize(new { companyId, name = before }), JsonSerializer.Serialize(new { companyId, name }), ipAddress, null, cancellationToken);
+            }
+
+            var company = (await ReadCompaniesAsync(conn, tx, companyId, cancellationToken))[0];
+            await tx.CommitAsync(cancellationToken);
+            return new UpdateCompanyResult(200, "OK", "Company updated.", company);
+        }
+        catch
+        {
+            await tx.RollbackAsync(cancellationToken);
+            throw;
+        }
     }
 
     private static async Task InsertAuditAsync(

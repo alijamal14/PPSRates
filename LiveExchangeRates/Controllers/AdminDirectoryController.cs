@@ -40,6 +40,36 @@ public sealed class AdminDirectoryController : ControllerBase
             })
             : null;
 
+    [HttpGet("company")]
+    public async Task<IActionResult> GetCompany(CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+
+        var companies = await _authRepo.GetCompaniesAsync(cancellationToken);
+        return Ok(new { ok = true, canEdit = principal.IsInRole(RoleNames.SuperAdmin) && !_options.AdminAccessReadOnly, companies });
+    }
+
+    [HttpPut("company/{companyId:int}")]
+    public async Task<IActionResult> UpdateCompany(int companyId, [FromBody] UpdateCompanyRequest? request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var principal = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
+        if (ReadOnlyPausedResult() is { } paused) return paused;
+        if (request is null) return BadRequest(new { ok = false, error = "Company name is required." });
+
+        var res = await _authRepo.UpdateCompanyAsync(companyId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
+        if (res.StatusCode != 200)
+        {
+            return StatusCode(res.StatusCode, new { ok = false, code = res.Code, error = res.Message });
+        }
+
+        return Ok(new { ok = true, company = res.Company });
+    }
+
     [HttpGet("locations")]
     public async Task<IActionResult> GetLocations(CancellationToken cancellationToken)
     {
@@ -89,9 +119,9 @@ public sealed class AdminDirectoryController : ControllerBase
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
         if (ReadOnlyPausedResult() is { } paused) return paused;
 
-        if (request is null || string.IsNullOrWhiteSpace(request.Location) || string.IsNullOrWhiteSpace(request.Company))
+        if (request is null || string.IsNullOrWhiteSpace(request.Location))
         {
-            return BadRequest(new { ok = false, error = "Location and Company are required." });
+            return BadRequest(new { ok = false, error = "Location is required." });
         }
 
         var res = await _authRepo.CreateLocationSafelyAsync(request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);

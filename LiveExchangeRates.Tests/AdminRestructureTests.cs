@@ -277,6 +277,18 @@ public sealed class AdminRestructureTests
         Assert.Equal(200, ctxValid.Response.StatusCode);
     }
 
+    [Theory]
+    [InlineData(RoleNames.Admin)]
+    [InlineData(RoleNames.Individual)]
+    public async Task UpdateCompany_IsSuperAdminOnly(string role)
+    {
+        var ctrl = new AdminDirectoryController(new FakeAdminAuthRepo(), MakeEpochTracker(), Options.Create(new LiveDisplayOptions()))
+        {
+            ControllerContext = new ControllerContext { HttpContext = WithPrincipal(MakePrincipal(role)) }
+        };
+        Assert.IsType<ForbidResult>(await ctrl.UpdateCompany(1, new UpdateCompanyRequest("New name"), CancellationToken.None));
+    }
+
     private static DefaultHttpContext WithPrincipal(PpsPrincipal p)
     {
         var ctx = new DefaultHttpContext();

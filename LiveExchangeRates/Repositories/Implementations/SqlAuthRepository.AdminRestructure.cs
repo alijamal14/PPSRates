@@ -1421,7 +1421,6 @@ DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
         }
 
         var cleanName = request.Location.Trim();
-        var cleanCompany = request.Company.Trim();
         var primaryZoneId = request.PrimaryZoneId.Value;
 
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
@@ -1467,11 +1466,10 @@ DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
             {
                 insLoc.Transaction = tx;
                 insLoc.CommandText = @"
-INSERT INTO dbo.Locations (Id, Location, Company, ZoneId, CreatedOn, Status)
-VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
+INSERT INTO dbo.Locations (Id, Location, ZoneId, CreatedOn, Status)
+VALUES (@Id, @Location, @ZoneId, SYSUTCDATETIME(), @Status);";
                 AddIntParam(insLoc, "@Id", locId);
                 AddParam(insLoc, "@Location", cleanName);
-                AddParam(insLoc, "@Company", cleanCompany);
                 AddIntParam(insLoc, "@ZoneId", primaryZoneId);
                 AddIntParam(insLoc, "@Status", request.Status == 0 ? 0 : 1);
                 await insLoc.ExecuteNonQueryAsync(cancellationToken);
@@ -1486,7 +1484,7 @@ VALUES (@Id, @Location, @Company, @ZoneId, SYSUTCDATETIME(), @Status);";
                 await insLink.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            var afterJson = JsonSerializer.Serialize(new { locId, location = cleanName, company = cleanCompany, primaryZoneId, status = request.Status == 0 ? 0 : 1 });
+            var afterJson = JsonSerializer.Serialize(new { locId, location = cleanName, primaryZoneId, status = request.Status == 0 ? 0 : 1 });
             await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "LOCATION_CREATED", "LOCATION", locId.ToString(CultureInfo.InvariantCulture), null, afterJson, ipAddress, null, cancellationToken);
             await tx.CommitAsync(cancellationToken);
 

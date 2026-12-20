@@ -110,6 +110,10 @@ public interface IAuthRepository
 
     // Admin directory & audit
     Task<IReadOnlyList<LocationSummary>> GetLocationsAsync(CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CompanySummary>> GetCompaniesAsync(CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
+    Task<UpdateCompanyResult> UpdateCompanyAsync(int companyId, UpdateCompanyRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException();
     Task<LocationSummary> UpsertLocationAsync(UpsertLocationRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
     Task<(bool Ok, string? Error)> AssignLocationZoneAsync(int locationId, AssignLocationZoneRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
     Task<(bool Ok, string? Error)> RemoveLocationZoneAsync(int locationId, int zoneId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);

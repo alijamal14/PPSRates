@@ -184,7 +184,14 @@ public sealed record LocationSummary(
 public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, int Status = 1);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record UpsertLocationRequest(int? Id, string Location, string Company, int? PrimaryZoneId, int Status);
+public sealed record UpsertLocationRequest(int? Id, string Location, int? PrimaryZoneId, int Status, string? Company = null);
+
+public sealed record CompanySummary(int CompanyId, string Name, int Status, int ZoneCount);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record UpdateCompanyRequest(string Name);
+
+public sealed record UpdateCompanyResult(int StatusCode, string Code, string Message, CompanySummary? Company = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record AssignLocationZoneRequest(int ZoneId, int? ExpectedZoneId = null);

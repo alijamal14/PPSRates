@@ -317,14 +317,14 @@ END");
     [Fact]
     public async Task BranchLinks_OneZonePerBranch_ChangeZoneAndRemoveRules()
     {
-        var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Lahore Mall", "PCE", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Lahore Mall", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, created.StatusCode);
         var branchId = created.Location!.Id;
         Assert.Single(created.Location.Zones);
         Assert.True(created.Location.Zones[0].IsPrimary);
 
         // Renaming or re-zoning an existing branch through create stays locked
-        var lockedEdit = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(branchId, "Lahore Renamed", "PCE", 4, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var lockedEdit = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(branchId, "Lahore Renamed", 4, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(409, lockedEdit.StatusCode);
         Assert.Equal("BRANCH_EDIT_LOCKED", lockedEdit.Code);
         Assert.Contains("Change zone", lockedEdit.Message);
@@ -368,7 +368,7 @@ END");
     [Fact]
     public async Task BranchLinks_ChangeZoneMovesActiveAndRevokedTvs()
     {
-        var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Karachi Clifton", "PCE", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Karachi Clifton", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, created.StatusCode);
         var branchId = created.Location!.Id;
 
@@ -402,6 +402,52 @@ END");
         var toLahore = await _repo.AssignLocationZoneSafelyAsync(branchId, new AssignLocationZoneRequest(4, 2), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, toLahore.StatusCode);
         Assert.Equal(4, await DeviceZoneAsync());
+    }
+
+    [Fact]
+    public async Task Migration015_MovesCompanyToTable_AndSuperAdminCanRename()
+    {
+        await using var db = new SqlConnection(_adminConnStr);
+        await db.OpenAsync();
+        async Task<int> CountAsync(string sql)
+        {
+            await using var cmd = new SqlCommand(sql, db);
+            return Convert.ToInt32(await cmd.ExecuteScalarAsync());
+        }
+
+        Assert.Null(await ScalarAsync(db, "SELECT COL_LENGTH(N'dbo.Locations', N'Company');"));
+        Assert.Equal(4, await CountAsync("SELECT COUNT(1) FROM dbo.Zones WHERE CompanyId = 1;"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_CREATED' AND CorrelationId = N'015_companies';"));
+
+        var companies = await _repo.GetCompaniesAsync();
+        var pce = Assert.Single(companies);
+        Assert.Equal("Pakistan Currency Exchange", pce.Name);
+        Assert.Equal(4, pce.ZoneCount);
+        Assert.Equal("Pakistan Currency Exchange", (await _repo.GetLocationsAsync()).First(l => l.Id == 1).Company);
+
+        var renamed = await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest("  Pakistan Currency Exchange Pvt Ltd.  "), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, renamed.StatusCode);
+        Assert.Equal("Pakistan Currency Exchange Pvt Ltd.", renamed.Company!.Name);
+        Assert.Equal("Pakistan Currency Exchange Pvt Ltd.", (await _repo.GetLocationsAsync()).First(l => l.Id == 1).Company);
+        Assert.Equal(1, await CountAsync(@"
+SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_UPDATED' AND EntityId = N'1'
+  AND JSON_VALUE(BeforeJson, '$.name') = N'Pakistan Currency Exchange'
+  AND JSON_VALUE(AfterJson, '$.name') = N'Pakistan Currency Exchange Pvt Ltd.';"));
+
+        Assert.Equal(400, (await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest(" "), _superAdminId, "SPCE_SUPER", null)).StatusCode);
+        Assert.Equal(404, (await _repo.UpdateCompanyAsync(99, new UpdateCompanyRequest("X"), _superAdminId, "SPCE_SUPER", null)).StatusCode);
+
+        // Re-running 015 changes nothing.
+        await ExecBatchesAsync(db, await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "015_companies.sql")));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM dbo.Companies;"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_CREATED';"));
+    }
+
+    private static async Task<object?> ScalarAsync(SqlConnection conn, string sql)
+    {
+        await using var cmd = new SqlCommand(sql, conn);
+        var v = await cmd.ExecuteScalarAsync();
+        return v is DBNull ? null : v;
     }
 
     [Fact]
