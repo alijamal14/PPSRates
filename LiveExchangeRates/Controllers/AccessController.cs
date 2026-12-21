@@ -218,7 +218,7 @@ ORDER BY A.AuditId DESC OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY;",
         if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
             return denied!;
 
-        var roleCatalog = await auth.GetCustomRolesCatalogAsync(includeDistinctCounts: true, ct);
+        var roleCatalog = await auth.GetAllRolesCatalogAsync(includeDistinctCounts: true, ct);
         await using var c = await db.CreateOpenConnectionAsync(ct);
         await using var cmd = Query(c, null, @"
 SELECT UR.LoginGUID, UR.RoleId, 'ALL' AS ScopeType, 0 AS ScopeId
@@ -267,6 +267,7 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
                 name = r.Name,
                 description = r.Description,
                 enabled = r.Enabled,
+                isSystem = r.IsSystem,
                 permissions = r.Permissions,
                 revision = r.Revision,
                 distinctAssigneeCount = r.DistinctAssigneeCount

@@ -361,7 +361,8 @@ public sealed record CustomRoleCatalogItem(
     bool Enabled,
     IReadOnlyList<string> Permissions,
     string Revision,
-    int DistinctAssigneeCount);
+    int DistinctAssigneeCount,
+    bool IsSystem = false);
 
 public sealed record UserAccessMutationResult(
     int StatusCode,

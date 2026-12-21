@@ -897,25 +897,28 @@ WHERE LoginGUID = @Guid;";
         }
     }
 
-    public async Task<IReadOnlyList<CustomRoleCatalogItem>> GetCustomRolesCatalogAsync(bool includeDistinctCounts, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<CustomRoleCatalogItem>> GetCustomRolesCatalogAsync(bool includeDistinctCounts, CancellationToken cancellationToken = default) =>
+        GetRolesCatalogCoreAsync(includeSystemRoles: false, includeDistinctCounts, cancellationToken);
+
+    public Task<IReadOnlyList<CustomRoleCatalogItem>> GetAllRolesCatalogAsync(bool includeDistinctCounts, CancellationToken cancellationToken = default) =>
+        GetRolesCatalogCoreAsync(includeSystemRoles: true, includeDistinctCounts, cancellationToken);
+
+    private async Task<IReadOnlyList<CustomRoleCatalogItem>> GetRolesCatalogCoreAsync(bool includeSystemRoles, bool includeDistinctCounts, CancellationToken cancellationToken)
     {
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = includeDistinctCounts
-            ? @"
+        var whereClause = includeSystemRoles ? "" : "WHERE R.IsSystem = 0";
+        var countExpr = includeDistinctCounts
+            ? "(SELECT COUNT(DISTINCT UR.LoginGUID) FROM auth.UserRoles AS UR WHERE UR.RoleId = R.RoleId)"
+            : "0";
+        cmd.CommandText = $@"
 SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), R.Enabled, R.Revision,
        (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
-       (SELECT COUNT(DISTINCT UR.LoginGUID) FROM auth.UserRoles AS UR WHERE UR.RoleId = R.RoleId) AS AssigneeCount
+       {countExpr} AS AssigneeCount,
+       R.IsSystem
 FROM auth.Roles AS R
-WHERE R.IsSystem = 0
-ORDER BY R.RoleName;"
-            : @"
-SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), R.Enabled, R.Revision,
-       (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
-       0 AS AssigneeCount
-FROM auth.Roles AS R
-WHERE R.IsSystem = 0
-ORDER BY R.RoleName;";
+{whereClause}
+ORDER BY R.IsSystem DESC, R.RoleName;";
 
         var list = new List<CustomRoleCatalogItem>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
@@ -932,7 +935,8 @@ ORDER BY R.RoleName;";
                 r.GetBoolean(3),
                 perms,
                 AuthCookieHelper.FormatRoleRevisionETag(revBytes),
-                r.GetInt32(6)));
+                r.GetInt32(6),
+                r.GetBoolean(7)));
         }
         return list;
     }

@@ -270,7 +270,9 @@ public sealed class AdminDirectoryController : ControllerBase
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
 
         var users = await _authRepo.GetUsersAsync(cancellationToken);
-        return Ok(new { ok = true, readOnly = _options.AdminAccessReadOnly, users, availableRoles = RoleNames.AllHumanRoles });
+        var allRoles = await _authRepo.GetAllRolesCatalogAsync(includeDistinctCounts: false, cancellationToken);
+        var availableRoles = allRoles.Where(r => r.IsSystem && r.Enabled).Select(r => r.Name).ToArray();
+        return Ok(new { ok = true, readOnly = _options.AdminAccessReadOnly, users, availableRoles = availableRoles.Length > 0 ? availableRoles : RoleNames.AllHumanRoles });
     }
 
     [HttpPost("users")]

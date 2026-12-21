@@ -187,6 +187,11 @@ public interface IAuthRepository
         CancellationToken cancellationToken = default) =>
         throw new NotSupportedException();
 
+    Task<IReadOnlyList<CustomRoleCatalogItem>> GetAllRolesCatalogAsync(
+        bool includeDistinctCounts,
+        CancellationToken cancellationToken = default) =>
+        GetCustomRolesCatalogAsync(includeDistinctCounts, cancellationToken);
+
     Task<CustomRoleMutationResult> SaveCustomRoleAsync(
         int roleId,
         string name,
