@@ -114,6 +114,8 @@ public interface IAuthRepository
         => throw new NotSupportedException();
     Task<UpdateCompanyResult> UpdateCompanyAsync(int companyId, UpdateCompanyRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
         => throw new NotSupportedException();
+    Task<bool> IsDevicePairingEnabledAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult(true);
     Task<LocationSummary> UpsertLocationAsync(UpsertLocationRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
     Task<(bool Ok, string? Error)> AssignLocationZoneAsync(int locationId, AssignLocationZoneRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);
     Task<(bool Ok, string? Error)> RemoveLocationZoneAsync(int locationId, int zoneId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default);

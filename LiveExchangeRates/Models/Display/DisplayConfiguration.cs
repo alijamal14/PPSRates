@@ -52,6 +52,10 @@ public static class DisplayConfiguration
         "enableStallShieldSunday","autoRefreshOnRelease","showVersionBadge"
     ];
 
+    private static readonly string[] CoreGlobeLayers = [
+        "showBoxes", "showRates", "showTimes", "showMaps", "showFlags", "showLines", "showSunlight"
+    ];
+
     public static string? Validate(string json, bool global)
     {
         if (json.Length > 100_000 || JsonNode.Parse(json) is not JsonObject obj)
@@ -64,7 +68,8 @@ public static class DisplayConfiguration
             var missing = required.Concat(Flags).Concat(Ranges.Keys).FirstOrDefault(k => !obj.ContainsKey(k));
             if (missing is not null) return $"Global configuration is missing {missing}.";
             if (obj["columnsByProfile"] is not JsonObject { Count: 3 } ||
-                obj["globeOptions"] is not JsonObject { Count: 7 })
+                obj["globeOptions"] is not JsonObject globeObj ||
+                !CoreGlobeLayers.All(globeObj.ContainsKey))
                 return "Include all three screen layouts and all globe layers.";
         }
         foreach (var (key, value) in obj)
@@ -96,7 +101,18 @@ public static class DisplayConfiguration
                     && slides.Select(s => s!["id"]!.ToString()).Distinct().Count() == slides.Count,
                 "globeOptions" => value is JsonObject layers && layers.All(l =>
                     l.Key is "showBoxes" or "showRates" or "showTimes" or "showMaps" or "showFlags" or "showLines" or "showSunlight"
+                        or "showBid" or "showAsk" or "showTt" or "showRateLabels"
                     && Boolean(l.Value)),
+                "tickerOptions" => value is JsonObject tickerOpts && tickerOpts.All(t =>
+                    t.Key is "showFlag" or "showBid" or "showAsk" or "showTt" or "showChange" or "showFooterText"
+                    && Boolean(t.Value)),
+                "graphOptions" => value is JsonObject graphOpts && graphOpts.All(g =>
+                    g.Key is "showBid" or "showChange" or "showFirst" or "showLow" or "showHigh" or "showAsk"
+                    && Boolean(g.Value)),
+                "attributeLabels" => value is JsonObject attrLabels && attrLabels.All(a =>
+                    a.Key is "currency" or "localTime" or "bid" or "ask" or "tt" or "openDay" or "dayRange"
+                        or "graphFirst" or "graphLow" or "graphHigh"
+                    && Text(a.Value, 28)),
                 "columnsByProfile" => value is JsonObject profiles && profiles.All(p =>
                     p.Key is "compact24" or "compact32" or "standard" && p.Value is JsonArray cols &&
                     cols.Count is > 0 and <= 7 && cols.All(c => c is JsonObject &&

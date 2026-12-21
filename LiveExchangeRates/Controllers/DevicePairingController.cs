@@ -41,11 +41,25 @@ public sealed class DevicePairingController : ControllerBase
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
+    private async Task<IActionResult?> PairingDisabledResultAsync(CancellationToken cancellationToken) =>
+        await _authRepo.IsDevicePairingEnabledAsync(cancellationToken)
+            ? null
+            : StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                ok = false,
+                code = "PAIRING_DISABLED",
+                error = "Display pairing is disabled in company settings. Sign in with a staff account instead."
+            });
+
     [HttpPost("pair/start")]
     [EnableRateLimiting("LiveDisplayPolicy")]
     public async Task<IActionResult> StartPairing([FromBody] StartPairingRequest? request, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
+        if (await PairingDisabledResultAsync(cancellationToken) is { } disabled)
+        {
+            return disabled;
+        }
         var ip = AuthCookieHelper.GetClientIp(HttpContext);
 
         var ban = await _ipBanService.GetStatusAsync(ip, cancellationToken);
@@ -91,6 +105,10 @@ public sealed class DevicePairingController : ControllerBase
     public async Task<IActionResult> PollPairing([FromBody] PollPairingRequest? request, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
+        if (await PairingDisabledResultAsync(cancellationToken) is { } disabled)
+        {
+            return disabled;
+        }
         if (request is null || request.PairingId == Guid.Empty)
         {
             return BadRequest(new { ok = false, error = "pairingId is required." });
@@ -166,6 +184,11 @@ public sealed class DevicePairingController : ControllerBase
         if (!principal.Allows("devices.pair",request.ZoneId,request.LocationId) && !principal.CanManageDeviceLocation(request.LocationId, request.ZoneId))
         {
             return NotFound(new { ok = false, error = "Location or zone not found in your scope." });
+        }
+
+        if (await PairingDisabledResultAsync(cancellationToken) is { } disabled)
+        {
+            return disabled;
         }
 
         var plainToken = PasswordHasher.GenerateOpaqueToken(32);

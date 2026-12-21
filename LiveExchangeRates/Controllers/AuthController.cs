@@ -193,10 +193,12 @@ public sealed class AuthController : ControllerBase
 
         var totpEnrollmentRequired = !user.TotpEnabled &&
             (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Admin));
+        var devicePairingEnabled = await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
 
         return Ok(new
         {
             ok = true,
+            devicePairingEnabled,
             csrfToken,
             passwordChangeRequired = user.PasswordChangeRequired,
             totpEnabled = user.TotpEnabled,
@@ -204,7 +206,8 @@ public sealed class AuthController : ControllerBase
             capabilities = new
             {
                 adminAccessReadOnly = _options.AdminAccessReadOnly && (user.Roles.Contains(RoleNames.SuperAdmin)),
-                permanentUserDeletion = _options.AllowPermanentUserDeletion && user.Roles.Contains(RoleNames.SuperAdmin)
+                permanentUserDeletion = _options.AllowPermanentUserDeletion && user.Roles.Contains(RoleNames.SuperAdmin),
+                devicePairingEnabled
             },
             principal = new
             {
@@ -261,9 +264,10 @@ public sealed class AuthController : ControllerBase
     }
 
     [HttpGet("me")]
-    public IActionResult GetMe()
+    public async Task<IActionResult> GetMe(CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
+        var devicePairingEnabled = await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null)
         {
@@ -271,7 +275,8 @@ public sealed class AuthController : ControllerBase
             {
                 ok = false,
                 error = "Not authenticated.",
-                authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime)
+                authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
+                devicePairingEnabled
             });
         }
 
@@ -282,6 +287,7 @@ public sealed class AuthController : ControllerBase
         {
             ok = true,
             authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
+            devicePairingEnabled,
             csrfToken = principal.CsrfToken,
             passwordChangeRequired = !principal.IsDevice && principal.PasswordChangeRequired,
             totpEnabled = principal.TotpEnabled,
@@ -289,7 +295,8 @@ public sealed class AuthController : ControllerBase
             capabilities = new
             {
                 adminAccessReadOnly = !principal.IsDevice && _options.AdminAccessReadOnly && principal.IsInRole(RoleNames.SuperAdmin),
-                permanentUserDeletion = !principal.IsDevice && _options.AllowPermanentUserDeletion && principal.IsInRole(RoleNames.SuperAdmin)
+                permanentUserDeletion = !principal.IsDevice && _options.AllowPermanentUserDeletion && principal.IsInRole(RoleNames.SuperAdmin),
+                devicePairingEnabled
             },
             principal = new
             {

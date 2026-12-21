@@ -23,18 +23,18 @@ public sealed partial class SqlAuthRepository : IAuthRepository
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-SELECT TOP 1 LoginGUID, LoginUser, LoginName, LocationsId, ISNULL(Status, 1) AS Status,
-       PasswordHashV2, TotpSecretEnc, ISNULL(TotpEnabled, 0) AS TotpEnabled,
-       SecurityStamp, ISNULL(FailedLoginCount, 0) AS FailedLoginCount, LockoutEndUtc,
-       CAST(CASE WHEN ISNULL(MustChangePassword, 0) = 1 THEN 1
-                 WHEN ISNULL(CannotChangePassword, 0) = 0 AND ISNULL(PasswordNeverExpires, 0) = 0
-                      AND ISNULL(P.MaxAgeDays, 0) > 0
-                      AND DATEADD(day, P.MaxAgeDays, ISNULL(PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
+SELECT TOP 1 U.LoginGUID, U.LoginUser, U.LoginName, U.LocationsId, ISNULL(U.Status, 1) AS Status,
+       U.PasswordHashV2, U.TotpSecretEnc, ISNULL(U.TotpEnabled, 0) AS TotpEnabled,
+       U.SecurityStamp, ISNULL(U.FailedLoginCount, 0) AS FailedLoginCount, U.LockoutEndUtc,
+       CAST(CASE WHEN ISNULL(U.MustChangePassword, 0) = 1 THEN 1
+                 WHEN ISNULL(U.CannotChangePassword, 0) = 0 AND ISNULL(U.PasswordNeverExpires, 0) = 0
+                      AND ISNULL(C.PasswordMaxAgeDays, 0) > 0
+                      AND DATEADD(day, C.PasswordMaxAgeDays, ISNULL(U.PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
                  ELSE 0 END AS bit) AS PasswordChangeRequired,
-       ISNULL(CannotChangePassword, 0) AS CannotChangePassword
-FROM dbo.LoginUsers
-LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
-WHERE LOWER(LTRIM(RTRIM(LoginUser))) = LOWER(LTRIM(RTRIM(@Username)));";
+       ISNULL(U.CannotChangePassword, 0) AS CannotChangePassword
+FROM dbo.LoginUsers AS U
+LEFT JOIN dbo.Companies AS C ON C.CompanyId = 1
+WHERE LOWER(LTRIM(RTRIM(U.LoginUser))) = LOWER(LTRIM(RTRIM(@Username)));";
         AddParam(cmd, "@Username", username);
 
         return await ReadUserAuthRecordAsync(conn, cmd, cancellationToken);
@@ -45,18 +45,18 @@ WHERE LOWER(LTRIM(RTRIM(LoginUser))) = LOWER(LTRIM(RTRIM(@Username)));";
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-SELECT TOP 1 LoginGUID, LoginUser, LoginName, LocationsId, ISNULL(Status, 1) AS Status,
-       PasswordHashV2, TotpSecretEnc, ISNULL(TotpEnabled, 0) AS TotpEnabled,
-       SecurityStamp, ISNULL(FailedLoginCount, 0) AS FailedLoginCount, LockoutEndUtc,
-       CAST(CASE WHEN ISNULL(MustChangePassword, 0) = 1 THEN 1
-                 WHEN ISNULL(CannotChangePassword, 0) = 0 AND ISNULL(PasswordNeverExpires, 0) = 0
-                      AND ISNULL(P.MaxAgeDays, 0) > 0
-                      AND DATEADD(day, P.MaxAgeDays, ISNULL(PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
+SELECT TOP 1 U.LoginGUID, U.LoginUser, U.LoginName, U.LocationsId, ISNULL(U.Status, 1) AS Status,
+       U.PasswordHashV2, U.TotpSecretEnc, ISNULL(U.TotpEnabled, 0) AS TotpEnabled,
+       U.SecurityStamp, ISNULL(U.FailedLoginCount, 0) AS FailedLoginCount, U.LockoutEndUtc,
+       CAST(CASE WHEN ISNULL(U.MustChangePassword, 0) = 1 THEN 1
+                 WHEN ISNULL(U.CannotChangePassword, 0) = 0 AND ISNULL(U.PasswordNeverExpires, 0) = 0
+                      AND ISNULL(C.PasswordMaxAgeDays, 0) > 0
+                      AND DATEADD(day, C.PasswordMaxAgeDays, ISNULL(U.PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
                  ELSE 0 END AS bit) AS PasswordChangeRequired,
-       ISNULL(CannotChangePassword, 0) AS CannotChangePassword
-FROM dbo.LoginUsers
-LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
-WHERE LoginGUID = @LoginGUID;";
+       ISNULL(U.CannotChangePassword, 0) AS CannotChangePassword
+FROM dbo.LoginUsers AS U
+LEFT JOIN dbo.Companies AS C ON C.CompanyId = 1
+WHERE U.LoginGUID = @LoginGUID;";
         AddGuidParam(cmd, "@LoginGUID", loginGuid);
 
         return await ReadUserAuthRecordAsync(conn, cmd, cancellationToken);
@@ -280,12 +280,12 @@ SELECT TOP 1 S.SessionId, S.LoginGUID, S.CsrfToken, S.ExpiresAtUtc, S.AbsoluteEx
        U.LoginUser, U.LoginName, U.LocationsId, ISNULL(U.TotpEnabled, 0) AS TotpEnabled,
        CAST(CASE WHEN ISNULL(U.MustChangePassword, 0) = 1 THEN 1
                  WHEN ISNULL(U.CannotChangePassword, 0) = 0 AND ISNULL(U.PasswordNeverExpires, 0) = 0
-                      AND ISNULL(P.MaxAgeDays, 0) > 0
-                      AND DATEADD(day, P.MaxAgeDays, ISNULL(U.PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
+                      AND ISNULL(C.PasswordMaxAgeDays, 0) > 0
+                      AND DATEADD(day, C.PasswordMaxAgeDays, ISNULL(U.PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
                  ELSE 0 END AS bit) AS PasswordChangeRequired
 FROM auth.Sessions AS S
 JOIN dbo.LoginUsers AS U ON S.LoginGUID = U.LoginGUID
-LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
+LEFT JOIN dbo.Companies AS C ON C.CompanyId = 1
 WHERE S.TokenHash = @TokenHash
   AND S.RevokedAtUtc IS NULL
   AND S.SecurityStamp = U.SecurityStamp
@@ -1773,6 +1773,15 @@ VALUES (@Guid, @ScopeType, @ZoneId, @LocationId);";
         await InsertAuditAsync(conn, null, actorGuid, actorUsername, action, entityType, entityId, beforeJson, afterJson, ipAddress, correlationId, cancellationToken);
     }
 
+    public async Task<bool> IsDevicePairingEnabledAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT ISNULL((SELECT TOP (1) AllowDevicePairing FROM dbo.Companies WHERE CompanyId = 1), CAST(1 AS BIT));";
+        var raw = await cmd.ExecuteScalarAsync(cancellationToken);
+        return raw is null || raw is DBNull || Convert.ToBoolean(raw, CultureInfo.InvariantCulture);
+    }
+
     public async Task<IReadOnlyList<CompanySummary>> GetCompaniesAsync(CancellationToken cancellationToken = default)
     {
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
@@ -1784,7 +1793,7 @@ VALUES (@Guid, @ScopeType, @ZoneId, @LocationId);";
         await using var cmd = conn.CreateCommand();
         if (tx is not null) cmd.Transaction = tx;
         cmd.CommandText = @"
-SELECT C.CompanyId, C.Name, C.Status, (SELECT COUNT(1) FROM dbo.Zones AS Z WHERE Z.CompanyId = C.CompanyId)
+SELECT C.CompanyId, C.Name, C.Status, (SELECT COUNT(1) FROM dbo.Zones AS Z WHERE Z.CompanyId = C.CompanyId), C.AllowDevicePairing, C.PasswordMaxAgeDays, C.LogoUrl
 FROM dbo.Companies AS C
 WHERE @Id IS NULL OR C.CompanyId = @Id
 ORDER BY C.CompanyId;";
@@ -1793,63 +1802,142 @@ ORDER BY C.CompanyId;";
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await r.ReadAsync(cancellationToken))
         {
-            list.Add(new CompanySummary(r.GetInt32(0), r.GetString(1), r.GetInt32(2), r.GetInt32(3)));
+            list.Add(new CompanySummary(r.GetInt32(0), r.GetString(1), r.GetInt32(2), r.GetInt32(3), r.GetBoolean(4), r.GetInt32(5), r.IsDBNull(6) ? null : r.GetString(6)));
         }
         return list;
     }
 
+    private static bool IsValidCompanyLogoUrl(string value)
+    {
+        if (value.Length > 350_000) return false;
+        if (value.StartsWith("/", StringComparison.Ordinal) && !value.StartsWith("//", StringComparison.Ordinal))
+            return value.Length <= 500;
+        if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
+            return value.Length <= 500;
+        return value.StartsWith("data:image/png;base64,", StringComparison.OrdinalIgnoreCase)
+            || value.StartsWith("data:image/jpeg;base64,", StringComparison.OrdinalIgnoreCase)
+            || value.StartsWith("data:image/webp;base64,", StringComparison.OrdinalIgnoreCase)
+            || value.StartsWith("data:image/svg+xml;base64,", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? AuditLogoValue(string? logo) =>
+        logo is null ? null
+        : logo.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ? $"data-uri({logo.Length} chars)"
+        : logo;
+
     public async Task<UpdateCompanyResult> UpdateCompanyAsync(int companyId, UpdateCompanyRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
     {
-        var name = (request.Name ?? string.Empty).Trim();
-        if (name.Length == 0 || name.Length > 200)
+        var hasLogoChange = request.ClearLogo || request.LogoUrl is not null;
+        if (request.Name is null && !request.AllowDevicePairing.HasValue && !request.PasswordMaxAgeDays.HasValue && !hasLogoChange)
         {
-            return new UpdateCompanyResult(400, "INVALID_NAME", "Company name is required and must be 200 characters or fewer.");
+            return new UpdateCompanyResult(400, "INVALID_REQUEST", "Provide a company name or setting to update.");
+        }
+
+        string? requestedName = null;
+        if (request.Name is not null)
+        {
+            requestedName = request.Name.Trim();
+            if (requestedName.Length == 0 || requestedName.Length > 200)
+            {
+                return new UpdateCompanyResult(400, "INVALID_NAME", "Company name is required and must be 200 characters or fewer.");
+            }
+        }
+
+        if (request.PasswordMaxAgeDays is < 0 or > 3650)
+        {
+            return new UpdateCompanyResult(400, "INVALID_PASSWORD_MAX_AGE", "Password expiry must be between 0 (never) and 3650 days.");
+        }
+
+        string? requestedLogo = null;
+        if (!request.ClearLogo && request.LogoUrl is not null)
+        {
+            var trimmedLogo = request.LogoUrl.Trim();
+            if (trimmedLogo.Length == 0)
+            {
+                requestedLogo = null;
+            }
+            else if (!IsValidCompanyLogoUrl(trimmedLogo))
+            {
+                return new UpdateCompanyResult(400, "INVALID_LOGO", "Logo must be a relative path, https:// URL, or PNG/JPEG/WebP/SVG image under 250 KB.");
+            }
+            else
+            {
+                requestedLogo = trimmedLogo;
+            }
         }
 
         await using var conn = await _connectionFactory.CreateOpenWriteConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
         try
         {
-            string? before;
+            string? beforeName = null;
+            bool beforeAllowPairing = true;
+            int beforePasswordMaxAgeDays = 90;
+            string? beforeLogoUrl = null;
             await using (var get = conn.CreateCommand())
             {
                 get.Transaction = tx;
-                get.CommandText = "SELECT Name FROM dbo.Companies WITH (UPDLOCK, HOLDLOCK) WHERE CompanyId = @Id;";
+                get.CommandText = "SELECT Name, AllowDevicePairing, PasswordMaxAgeDays, LogoUrl FROM dbo.Companies WITH (UPDLOCK, HOLDLOCK) WHERE CompanyId = @Id;";
                 AddIntParam(get, "@Id", companyId);
-                before = await get.ExecuteScalarAsync(cancellationToken) as string;
+                await using var r = await get.ExecuteReaderAsync(cancellationToken);
+                if (await r.ReadAsync(cancellationToken))
+                {
+                    beforeName = r.GetString(0);
+                    beforeAllowPairing = r.GetBoolean(1);
+                    beforePasswordMaxAgeDays = r.GetInt32(2);
+                    beforeLogoUrl = r.IsDBNull(3) ? null : r.GetString(3);
+                }
             }
-            if (before is null)
+            if (beforeName is null)
             {
                 await tx.RollbackAsync(cancellationToken);
                 return new UpdateCompanyResult(404, "NOT_FOUND", $"Company #{companyId} does not exist.");
             }
 
-            await using (var dup = conn.CreateCommand())
+            var nextName = requestedName ?? beforeName;
+            var nextAllowPairing = request.AllowDevicePairing ?? beforeAllowPairing;
+            var nextPasswordMaxAgeDays = request.PasswordMaxAgeDays ?? beforePasswordMaxAgeDays;
+            var nextLogoUrl = request.ClearLogo ? null : (request.LogoUrl is not null ? requestedLogo : beforeLogoUrl);
+
+            if (requestedName is not null)
             {
+                await using var dup = conn.CreateCommand();
                 dup.Transaction = tx;
                 dup.CommandText = "SELECT COUNT(1) FROM dbo.Companies WHERE CompanyId <> @Id AND LOWER(Name) = LOWER(@Name);";
                 AddIntParam(dup, "@Id", companyId);
-                AddParam(dup, "@Name", name);
+                AddParam(dup, "@Name", nextName);
                 if (Convert.ToInt32(await dup.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0)
                 {
                     await tx.RollbackAsync(cancellationToken);
-                    return new UpdateCompanyResult(409, "DUPLICATE_COMPANY", $"Company '{name}' already exists.");
+                    return new UpdateCompanyResult(409, "DUPLICATE_COMPANY", $"Company '{nextName}' already exists.");
                 }
             }
 
-            if (!string.Equals(before, name, StringComparison.Ordinal))
+            if (!string.Equals(beforeName, nextName, StringComparison.Ordinal)
+                || beforeAllowPairing != nextAllowPairing
+                || beforePasswordMaxAgeDays != nextPasswordMaxAgeDays
+                || !string.Equals(beforeLogoUrl, nextLogoUrl, StringComparison.Ordinal))
             {
                 await using (var up = conn.CreateCommand())
                 {
                     up.Transaction = tx;
-                    up.CommandText = "UPDATE dbo.Companies SET Name = @Name, UpdatedOn = SYSUTCDATETIME() WHERE CompanyId = @Id;";
+                    up.CommandText = "UPDATE dbo.Companies SET Name = @Name, AllowDevicePairing = @AllowDevicePairing, PasswordMaxAgeDays = @PasswordMaxAgeDays, LogoUrl = @LogoUrl, UpdatedOn = SYSUTCDATETIME() WHERE CompanyId = @Id;";
                     AddIntParam(up, "@Id", companyId);
-                    AddParam(up, "@Name", name);
+                    AddParam(up, "@Name", nextName);
+                    var pairingParam = up.CreateParameter();
+                    pairingParam.ParameterName = "@AllowDevicePairing";
+                    pairingParam.DbType = DbType.Boolean;
+                    pairingParam.Value = nextAllowPairing;
+                    up.Parameters.Add(pairingParam);
+                    AddIntParam(up, "@PasswordMaxAgeDays", nextPasswordMaxAgeDays);
+                    AddParam(up, "@LogoUrl", nextLogoUrl);
                     await up.ExecuteNonQueryAsync(cancellationToken);
                 }
 
                 await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "COMPANY_UPDATED", "COMPANY", companyId.ToString(CultureInfo.InvariantCulture),
-                    JsonSerializer.Serialize(new { companyId, name = before }), JsonSerializer.Serialize(new { companyId, name }), ipAddress, null, cancellationToken);
+                    JsonSerializer.Serialize(new { companyId, name = beforeName, allowDevicePairing = beforeAllowPairing, passwordMaxAgeDays = beforePasswordMaxAgeDays, logoUrl = AuditLogoValue(beforeLogoUrl) }),
+                    JsonSerializer.Serialize(new { companyId, name = nextName, allowDevicePairing = nextAllowPairing, passwordMaxAgeDays = nextPasswordMaxAgeDays, logoUrl = AuditLogoValue(nextLogoUrl) }),
+                    ipAddress, null, cancellationToken);
             }
 
             var company = (await ReadCompaniesAsync(conn, tx, companyId, cancellationToken))[0];
