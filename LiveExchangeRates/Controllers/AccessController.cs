@@ -223,7 +223,8 @@ ORDER BY A.AuditId DESC OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY;",
         await using var cmd = Query(c, null, @"
 SELECT UR.LoginGUID, UR.RoleId, 'ALL' AS ScopeType, 0 AS ScopeId
 FROM auth.UserRoles AS UR
-JOIN auth.CustomRoles AS C ON C.RoleId = UR.RoleId;
+JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
+WHERE R.IsSystem = 0;
 SELECT S.LoginGUID,S.LastSeenAtUtc,S.IpAddress,S.SessionId,S.CreatedAtUtc,S.UserAgent FROM auth.Sessions S JOIN dbo.LoginUsers U ON S.LoginGUID=U.LoginGUID
 WHERE S.SecurityStamp=U.SecurityStamp AND S.RevokedAtUtc IS NULL AND S.ExpiresAtUtc>SYSUTCDATETIME()
 AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;

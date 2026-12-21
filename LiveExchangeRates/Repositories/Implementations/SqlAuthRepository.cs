@@ -134,7 +134,7 @@ WHERE U.LoginGUID = @LoginGUID;";
 SELECT R.RoleName
 FROM auth.UserRoles AS UR
 JOIN auth.Roles AS R ON UR.RoleId = R.RoleId
-WHERE NOT EXISTS(SELECT 1 FROM auth.CustomRoles C WHERE C.RoleId=R.RoleId) AND UR.LoginGUID = @LoginGUID;";
+WHERE R.IsSystem = 1 AND UR.LoginGUID = @LoginGUID;";
             AddGuidParam(roleCmd, "@LoginGUID", loginGuid);
             await using var rr = await roleCmd.ExecuteReaderAsync(cancellationToken);
             while (await rr.ReadAsync(cancellationToken))
@@ -317,7 +317,7 @@ WHERE S.TokenHash = @TokenHash
         await using (var grantCmd = conn.CreateCommand())
         {
             grantCmd.CommandText = @"SELECT DISTINCT P.PermissionKey, 'ALL' AS ScopeType, 0 AS ScopeId
-FROM auth.UserRoles UR JOIN auth.CustomRoles R ON R.RoleId=UR.RoleId AND R.Enabled=1
+FROM auth.UserRoles UR JOIN auth.Roles R ON R.RoleId=UR.RoleId AND R.IsSystem=0 AND R.Enabled=1
 JOIN auth.RolePermissions P ON P.RoleId=UR.RoleId WHERE UR.LoginGUID=@Guid";
             AddGuidParam(grantCmd,"@Guid",loginGuid);
             await using var reader = await grantCmd.ExecuteReaderAsync(cancellationToken);
@@ -1654,7 +1654,7 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
         await using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
-            del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid AND RoleId NOT IN (SELECT RoleId FROM auth.CustomRoles);";
+            del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid AND RoleId IN (SELECT RoleId FROM auth.Roles WHERE IsSystem = 1);";
             AddGuidParam(del, "@Guid", loginGuid);
             await del.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -1665,7 +1665,7 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
             insRole.Transaction = tx;
             insRole.CommandText = @"
 INSERT INTO auth.UserRoles (LoginGUID, RoleId, AssignedBy)
-SELECT @Guid, RoleId, @AssignedBy FROM auth.Roles WHERE RoleName = @RoleName;";
+SELECT @Guid, RoleId, @AssignedBy FROM auth.Roles WHERE RoleName = @RoleName AND IsSystem = 1;";
             AddGuidParam(insRole, "@Guid", loginGuid);
             AddParam(insRole, "@RoleName", roleName.Trim());
             AddNullableGuidParam(insRole, "@AssignedBy", actorGuid);

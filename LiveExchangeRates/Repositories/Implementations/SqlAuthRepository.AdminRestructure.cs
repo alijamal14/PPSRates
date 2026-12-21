@@ -239,7 +239,7 @@ SELECT R.RoleName
 FROM auth.UserRoles AS UR
 JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
 WHERE UR.LoginGUID = @LoginGUID
-  AND NOT EXISTS (SELECT 1 FROM auth.CustomRoles AS C WHERE C.RoleId = R.RoleId)
+  AND R.IsSystem = 1
 ORDER BY R.RoleName;";
             AddGuidParam(rCmd, "@LoginGUID", loginGuid);
             await using var rr = await rCmd.ExecuteReaderAsync(ct);
@@ -264,11 +264,11 @@ ORDER BY R.RoleName;";
         {
             gCmd.Transaction = tx;
             gCmd.CommandText = @"
-SELECT UR.RoleId, R.RoleName, C.Enabled, C.Revision, 'ALL' AS ScopeType, 0 AS ScopeId
+SELECT UR.RoleId, R.RoleName, R.Enabled, R.Revision, 'ALL' AS ScopeType, 0 AS ScopeId
 FROM auth.UserRoles AS UR
 JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
-JOIN auth.CustomRoles AS C ON C.RoleId = UR.RoleId
 WHERE UR.LoginGUID = @LoginGUID
+  AND R.IsSystem = 0
 ORDER BY R.RoleName;";
             AddGuidParam(gCmd, "@LoginGUID", loginGuid);
             await using var gr = await gCmd.ExecuteReaderAsync(ct);
@@ -439,7 +439,7 @@ ORDER BY S.LastSeenAtUtc DESC;";
             {
                 await using var rCmd = conn.CreateCommand();
                 rCmd.Transaction = tx;
-                rCmd.CommandText = "SELECT Enabled, Revision FROM auth.CustomRoles WITH (UPDLOCK, HOLDLOCK) WHERE RoleId = @RoleId;";
+                rCmd.CommandText = "SELECT Enabled, Revision FROM auth.Roles WITH (UPDLOCK, HOLDLOCK) WHERE RoleId = @RoleId AND IsSystem = 0;";
                 AddIntParam(rCmd, "@RoleId", roleId);
                 await using var rr = await rCmd.ExecuteReaderAsync(cancellationToken);
                 if (!await rr.ReadAsync(cancellationToken))
@@ -903,18 +903,18 @@ WHERE LoginGUID = @Guid;";
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = includeDistinctCounts
             ? @"
-SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), C.Enabled, C.Revision,
+SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), R.Enabled, R.Revision,
        (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
        (SELECT COUNT(DISTINCT UR.LoginGUID) FROM auth.UserRoles AS UR WHERE UR.RoleId = R.RoleId) AS AssigneeCount
 FROM auth.Roles AS R
-JOIN auth.CustomRoles AS C ON C.RoleId = R.RoleId
+WHERE R.IsSystem = 0
 ORDER BY R.RoleName;"
             : @"
-SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), C.Enabled, C.Revision,
+SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), R.Enabled, R.Revision,
        (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
        0 AS AssigneeCount
 FROM auth.Roles AS R
-JOIN auth.CustomRoles AS C ON C.RoleId = R.RoleId
+WHERE R.IsSystem = 0
 ORDER BY R.RoleName;";
 
         var list = new List<CustomRoleCatalogItem>();
@@ -970,9 +970,8 @@ ORDER BY R.RoleName;";
                 {
                     sel.Transaction = tx;
                     sel.CommandText = @"
-SELECT R.RoleName, ISNULL(R.Description, N''), C.Enabled, C.Revision
+SELECT R.RoleName, ISNULL(R.Description, N''), R.IsSystem, R.Enabled, R.Revision
 FROM auth.Roles AS R WITH (UPDLOCK, HOLDLOCK)
-LEFT JOIN auth.CustomRoles AS C WITH (UPDLOCK, HOLDLOCK) ON C.RoleId = R.RoleId
 WHERE R.RoleId = @RoleId;";
                     AddIntParam(sel, "@RoleId", roleId);
                     await using var r = await sel.ExecuteReaderAsync(cancellationToken);
@@ -981,15 +980,15 @@ WHERE R.RoleId = @RoleId;";
                         await tx.RollbackAsync(cancellationToken);
                         return new CustomRoleMutationResult(404, "ROLE_NOT_FOUND", "Custom role not found.");
                     }
-                    if (r.IsDBNull(2))
+                    if (r.GetBoolean(2))
                     {
                         await tx.RollbackAsync(cancellationToken);
                         return new CustomRoleMutationResult(403, "PROTECTED_ROLE", "Built-in roles cannot be edited.");
                     }
                     currentName = r.GetString(0).Trim();
                     currentDesc = r.GetString(1).Trim();
-                    currentEnabled = r.GetBoolean(2);
-                    currentRev = (byte[])r.GetValue(3);
+                    currentEnabled = r.GetBoolean(3);
+                    currentRev = (byte[])r.GetValue(4);
                 }
 
                 if (expectedRevision is null || !currentRev.AsSpan().SequenceEqual(expectedRevision))
@@ -1046,10 +1045,8 @@ WHERE R.RoleId = @RoleId;";
                 await using var ins = conn.CreateCommand();
                 ins.Transaction = tx;
                 ins.CommandText = @"
-INSERT INTO auth.Roles (RoleName, Description) VALUES (@Name, @Desc);
-DECLARE @NewId INT = CONVERT(int, SCOPE_IDENTITY());
-INSERT INTO auth.CustomRoles (RoleId, Enabled) VALUES (@NewId, @Enabled);
-SELECT @NewId;";
+INSERT INTO auth.Roles (RoleName, Description, IsSystem, Enabled) VALUES (@Name, @Desc, 0, @Enabled);
+SELECT CONVERT(int, SCOPE_IDENTITY());";
                 AddParam(ins, "@Name", cleanName);
                 AddParam(ins, "@Desc", cleanDesc);
                 var pEn = ins.CreateParameter(); pEn.ParameterName = "@Enabled"; pEn.DbType = DbType.Boolean; pEn.Value = enabled; ins.Parameters.Add(pEn);
@@ -1060,8 +1057,7 @@ SELECT @NewId;";
                 await using var upd = conn.CreateCommand();
                 upd.Transaction = tx;
                 upd.CommandText = @"
-UPDATE auth.Roles SET RoleName = @Name, Description = @Desc WHERE RoleId = @RoleId;
-UPDATE auth.CustomRoles SET Enabled = @Enabled WHERE RoleId = @RoleId;";
+UPDATE auth.Roles SET RoleName = @Name, Description = @Desc, Enabled = @Enabled WHERE RoleId = @RoleId;";
                 AddIntParam(upd, "@RoleId", targetRoleId);
                 AddParam(upd, "@Name", cleanName);
                 AddParam(upd, "@Desc", cleanDesc);
@@ -1110,9 +1106,9 @@ WHERE EXISTS (SELECT 1 FROM auth.UserRoles AS UR WHERE UR.RoleId = @RoleId AND U
             {
                 readBack.Transaction = tx;
                 readBack.CommandText = @"
-SELECT C.Revision,
+SELECT R.Revision,
        (SELECT COUNT(DISTINCT UR.LoginGUID) FROM auth.UserRoles AS UR WHERE UR.RoleId = @RoleId)
-FROM auth.CustomRoles AS C WHERE C.RoleId = @RoleId;";
+FROM auth.Roles AS R WHERE R.RoleId = @RoleId;";
                 AddIntParam(readBack, "@RoleId", targetRoleId);
                 await using var rr = await readBack.ExecuteReaderAsync(cancellationToken);
                 await rr.ReadAsync(cancellationToken);
@@ -1164,9 +1160,8 @@ FROM auth.CustomRoles AS C WHERE C.RoleId = @RoleId;";
             {
                 sel.Transaction = tx;
                 sel.CommandText = @"
-SELECT R.RoleName, C.Revision
+SELECT R.RoleName, R.IsSystem, R.Revision
 FROM auth.Roles AS R WITH (UPDLOCK, HOLDLOCK)
-LEFT JOIN auth.CustomRoles AS C WITH (UPDLOCK, HOLDLOCK) ON C.RoleId = R.RoleId
 WHERE R.RoleId = @RoleId;";
                 AddIntParam(sel, "@RoleId", roleId);
                 await using var r = await sel.ExecuteReaderAsync(cancellationToken);
@@ -1175,13 +1170,13 @@ WHERE R.RoleId = @RoleId;";
                     await tx.RollbackAsync(cancellationToken);
                     return new CustomRoleMutationResult(404, "ROLE_NOT_FOUND", "Custom role not found.");
                 }
-                if (r.IsDBNull(1))
+                if (r.GetBoolean(1))
                 {
                     await tx.RollbackAsync(cancellationToken);
                     return new CustomRoleMutationResult(403, "PROTECTED_ROLE", "Built-in roles cannot be deleted.");
                 }
                 roleName = r.GetString(0).Trim();
-                currentRev = (byte[])r.GetValue(1);
+                currentRev = (byte[])r.GetValue(2);
             }
 
             if (!currentRev.AsSpan().SequenceEqual(expectedRevision))
@@ -1207,7 +1202,6 @@ WHERE R.RoleId = @RoleId;";
                 delCmd.Transaction = tx;
                 delCmd.CommandText = @"
 DELETE FROM auth.RolePermissions WHERE RoleId = @RoleId;
-DELETE FROM auth.CustomRoles WHERE RoleId = @RoleId;
 DELETE FROM auth.Roles WHERE RoleId = @RoleId;";
                 AddIntParam(delCmd, "@RoleId", roleId);
                 await delCmd.ExecuteNonQueryAsync(cancellationToken);
