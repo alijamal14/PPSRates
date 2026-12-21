@@ -8,8 +8,8 @@ public static class RoleNames
     public const string SuperAdmin = "SuperAdmin";
     /// <summary>Changes rates for all zones.</summary>
     public const string Admin = "Admin";
-    /// <summary>Separate user who sees one branch's display feed (LOCATION scope).</summary>
-    public const string Individual = "Individual";
+    /// <summary>Branch-level user who sees one branch's display feed (LOCATION scope).</summary>
+    public const string Branch = "Branch";
     /// <summary>In-memory identity of a paired TV; not a database role.</summary>
     public const string DisplayDevice = "DisplayDevice";
 
@@ -17,7 +17,7 @@ public static class RoleNames
     [
         SuperAdmin,
         Admin,
-        Individual
+        Branch
     ];
 }
 
@@ -25,11 +25,11 @@ public sealed record UserScopeEntry(string ScopeType, int? ZoneId, int? Location
 
 /// <summary>
 /// Scope is no longer chosen by hand: it follows from the built-in role.
-/// SuperAdmin / Admin are system-wide (ALL); Individual is limited to the user's own branch.
+/// SuperAdmin / Admin are system-wide (ALL); Branch is limited to the user's own branch.
 /// </summary>
 public static class RoleScopeRules
 {
-    /// <summary>Returns the scopes a user gets for these roles, or null when an Individual has no branch.</summary>
+    /// <summary>Returns the scopes a user gets for these roles, or null when a Branch user has no branch.</summary>
     public static IReadOnlyList<UserScopeEntry>? Derive(IEnumerable<string> roles, int? locationsId)
     {
         if (roles.Any(r => r is RoleNames.SuperAdmin or RoleNames.Admin))
@@ -214,10 +214,10 @@ public sealed record ZoneCatalogItem(int ZoneId, string ZoneName, int Status = 1
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpsertLocationRequest(int? Id, string Location, int? PrimaryZoneId, int Status, string? Company = null);
 
-public sealed record CompanySummary(int CompanyId, string Name, int Status, int ZoneCount);
+public sealed record CompanySummary(int CompanyId, string Name, int Status, int ZoneCount, bool AllowDevicePairing = true, int PasswordMaxAgeDays = 90, string? LogoUrl = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record UpdateCompanyRequest(string Name);
+public sealed record UpdateCompanyRequest(string? Name = null, bool? AllowDevicePairing = null, int? PasswordMaxAgeDays = null, string? LogoUrl = null, bool ClearLogo = false);
 
 public sealed record UpdateCompanyResult(int StatusCode, string Code, string Message, CompanySummary? Company = null);
 

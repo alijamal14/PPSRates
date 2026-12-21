@@ -87,8 +87,8 @@ public static class PermissionCatalogue
                 new("display.announcements", "none", "Not granted")
             ]),
         new(
-            RoleNames.Individual,
-            "Separate user who views the live display feed of one assigned branch. Cannot change rates, TVs, or display settings.",
+            RoleNames.Branch,
+            "Branch-level user who views the live display feed of one assigned branch. Cannot change rates, TVs, or display settings.",
             ["My security"],
             [
                 new("pricing.read", "none", "Not granted"),

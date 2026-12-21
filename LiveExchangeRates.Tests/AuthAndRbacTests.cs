@@ -33,9 +33,9 @@ public sealed class AuthAndRbacTests
     }
 
     [Fact]
-    public void OnlySuperAdminManagesDevices_AdminPricesAllZones_IndividualNeither()
+    public void OnlySuperAdminManagesDevices_AdminPricesAllZones_BranchNeither()
     {
-        var individual = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.Individual},
+        var individual = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.Branch},
             AllowedLocationIds = new HashSet<int>{2}, AllowedZoneIds = new HashSet<int>{3},
             Scopes = [new("LOCATION",null,2)] };
         Assert.False(individual.CanManageDeviceLocation(2,3));
@@ -131,7 +131,7 @@ public sealed class AuthAndRbacTests
             IsDevice = false,
             LoginGuid = Guid.NewGuid(),
             Username = "punjab_mgr",
-            Roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { RoleNames.Individual },
+            Roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { RoleNames.Branch },
             AllowedZoneIds = new HashSet<int> { 1 }
         });
         var scopedCtrl = new LiveDisplayController(store, opts, env, clock)

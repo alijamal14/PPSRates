@@ -319,7 +319,7 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
 
         var derived = RoleScopeRules.Derive(request.Roles.Select(r => r.Trim()), request.LocationsId);
         if (derived is null)
-            return BadRequest(new { ok = false, error = "Individual users need a branch." });
+            return BadRequest(new { ok = false, error = "Branch users need a branch." });
         request = request with { Scopes = derived, CustomGrants = RoleScopeRules.GlobalGrants(request.CustomGrants) };
 
         var res = await auth.UpdateUserAccessAsync(
@@ -728,8 +728,8 @@ IF @@ROWCOUNT<>1 THROW 51000,'Unknown user',1;", new { id, mustChangePassword = 
             return denied!;
         await using var c = await db.CreateOpenConnectionAsync(ct);
         await using var cmd = Query(c, null, @"
-SELECT U.MustChangePassword, U.CannotChangePassword, U.PasswordNeverExpires, U.PasswordChangedAtUtc, ISNULL(P.MaxAgeDays, 0)
-FROM dbo.LoginUsers AS U LEFT JOIN auth.PasswordPolicy AS P ON P.Id = 1
+SELECT U.MustChangePassword, U.CannotChangePassword, U.PasswordNeverExpires, U.PasswordChangedAtUtc, ISNULL(C.PasswordMaxAgeDays, 0)
+FROM dbo.LoginUsers AS U LEFT JOIN dbo.Companies AS C ON C.CompanyId = 1
 WHERE U.LoginGUID = @User;", ("User", id));
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return NotFound(new { ok = false, error = "Unknown user." });
@@ -791,7 +791,7 @@ VALUES(@Actor, @Name, N'USER_ACCOUNT_OPTIONS_UPDATED', N'USER', CONVERT(nvarchar
         if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin))
             return denied!;
         await using var c = await db.CreateOpenConnectionAsync(ct);
-        await using var cmd = Query(c, null, "SELECT ISNULL((SELECT MaxAgeDays FROM auth.PasswordPolicy WHERE Id = 1), 0);");
+        await using var cmd = Query(c, null, "SELECT ISNULL((SELECT PasswordMaxAgeDays FROM dbo.Companies WHERE CompanyId = 1), 0);");
         return Ok(new { ok = true, maxAgeDays = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) });
     }
 
@@ -807,13 +807,12 @@ VALUES(@Actor, @Name, N'USER_ACCOUNT_OPTIONS_UPDATED', N'USER', CONVERT(nvarchar
         await using var c = await db.CreateOpenWriteConnectionAsync(ct);
         await using var tx = await c.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         await using var cmd = Query(c, tx, @"
-DECLARE @Before INT = (SELECT MaxAgeDays FROM auth.PasswordPolicy WITH (UPDLOCK, HOLDLOCK) WHERE Id = 1);
-IF @Before IS NULL INSERT INTO auth.PasswordPolicy (Id, MaxAgeDays, UpdatedBy) VALUES (1, @Days, @Actor);
-ELSE UPDATE auth.PasswordPolicy SET MaxAgeDays = @Days, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @Actor WHERE Id = 1;
+DECLARE @Before INT = (SELECT PasswordMaxAgeDays FROM dbo.Companies WITH (UPDLOCK, HOLDLOCK) WHERE CompanyId = 1);
+UPDATE dbo.Companies SET PasswordMaxAgeDays = @Days, UpdatedOn = SYSUTCDATETIME() WHERE CompanyId = 1;
 INSERT audit.ChangeLog(ActorLoginGUID, ActorUsername, Action, EntityType, EntityId, BeforeJson, AfterJson, IpAddress)
-VALUES(@Actor, @Name, N'PASSWORD_POLICY_UPDATED', N'POLICY', N'password',
-       CASE WHEN @Before IS NULL THEN NULL ELSE CONCAT(N'{""maxAgeDays"":', @Before, N'}') END,
-       CONCAT(N'{""maxAgeDays"":', @Days, N'}'), @Ip);",
+VALUES(@Actor, @Name, N'PASSWORD_POLICY_UPDATED', N'COMPANY', N'1',
+       CASE WHEN @Before IS NULL THEN NULL ELSE CONCAT(N'{""passwordMaxAgeDays"":', @Before, N'}') END,
+       CONCAT(N'{""passwordMaxAgeDays"":', @Days, N'}'), @Ip);",
             ("Days", input.MaxAgeDays), ("Actor", actor.LoginGuid!.Value), ("Name", actor.Username ?? "unknown"),
             ("Ip", AuthCookieHelper.GetClientIp(HttpContext) ?? ""));
         await cmd.ExecuteNonQueryAsync(ct);

@@ -66,7 +66,7 @@ public sealed class AdminRestructureTests
             var res = Assert.IsType<OkObjectResult>(await ctrl.PermissionsCatalogue(CancellationToken.None));
             var json = JsonSerializer.Serialize(res.Value);
             Assert.Contains("pricing.read", json);
-            Assert.Contains("Individual", json);
+            Assert.Contains("Branch", json);
             Assert.DoesNotContain("TreasuryAdmin", json);
             Assert.Contains("CustomDisabled", json);
             Assert.DoesNotContain("distinctAssigneeCount", json, StringComparison.OrdinalIgnoreCase);
@@ -75,7 +75,7 @@ public sealed class AdminRestructureTests
             Assert.DoesNotContain("assignments", json, StringComparison.OrdinalIgnoreCase);
         }
 
-        foreach (var role in new[] { RoleNames.Admin, RoleNames.Individual })
+        foreach (var role in new[] { RoleNames.Admin, RoleNames.Branch })
         {
             var ctrl = CreateAccessController(repo, MakePrincipal(role));
             var denied = Assert.IsType<ObjectResult>(await ctrl.PermissionsCatalogue(CancellationToken.None));
@@ -132,7 +132,7 @@ public sealed class AdminRestructureTests
         Assert.Equal(403, pubDenied.StatusCode);
 
         // Individual alone: cannot pair TVs
-        var branchStaff = MakePrincipal(RoleNames.Individual);
+        var branchStaff = MakePrincipal(RoleNames.Branch);
         var pCtrl = new DevicePairingController(
             repo,
             MakeEpochTracker(),
@@ -279,7 +279,7 @@ public sealed class AdminRestructureTests
 
     [Theory]
     [InlineData(RoleNames.Admin)]
-    [InlineData(RoleNames.Individual)]
+    [InlineData(RoleNames.Branch)]
     public async Task UpdateCompany_IsSuperAdminOnly(string role)
     {
         var ctrl = new AdminDirectoryController(new FakeAdminAuthRepo(), MakeEpochTracker(), Options.Create(new LiveDisplayOptions()))
@@ -287,6 +287,64 @@ public sealed class AdminRestructureTests
             ControllerContext = new ControllerContext { HttpContext = WithPrincipal(MakePrincipal(role)) }
         };
         Assert.IsType<ForbidResult>(await ctrl.UpdateCompany(1, new UpdateCompanyRequest("New name"), CancellationToken.None));
+        Assert.IsType<ForbidResult>(await ctrl.UpdateCompany(1, new UpdateCompanyRequest(AllowDevicePairing: false), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DevicePairingDisabled_BlocksStartPollApprove_ButAllowsMonitoringAndRevoke()
+    {
+        var repo = new FakeAdminAuthRepo { DevicePairingEnabled = false };
+        var displayOpts = Options.Create(new LiveDisplayOptions());
+        var superAdmin = MakePrincipal(RoleNames.SuperAdmin);
+        var ctrl = new DevicePairingController(
+            repo,
+            MakeEpochTracker(),
+            new StubIpBanService(),
+            new StubTurnstileVerifier(),
+            displayOpts,
+            new StubEnv())
+        {
+            ControllerContext = new ControllerContext { HttpContext = WithPrincipal(superAdmin) }
+        };
+
+        var startRes = Assert.IsType<ObjectResult>(await ctrl.StartPairing(new StartPairingRequest("Lobby TV", null, "token"), CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, startRes.StatusCode);
+        Assert.Contains("PAIRING_DISABLED", System.Text.Json.JsonSerializer.Serialize(startRes.Value));
+
+        var pollRes = Assert.IsType<ObjectResult>(await ctrl.PollPairing(new DevicePairingController.PollPairingRequest(Guid.NewGuid()), CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, pollRes.StatusCode);
+        Assert.Contains("PAIRING_DISABLED", System.Text.Json.JsonSerializer.Serialize(pollRes.Value));
+
+        var approveRes = Assert.IsType<ObjectResult>(await ctrl.ApprovePairing(Guid.NewGuid(), new ApprovePairingRequest(1, 1, "Lobby TV", null), CancellationToken.None));
+        Assert.Equal(StatusCodes.Status403Forbidden, approveRes.StatusCode);
+        Assert.Contains("PAIRING_DISABLED", System.Text.Json.JsonSerializer.Serialize(approveRes.Value));
+
+        // Existing devices remain monitorable & revocable
+        Assert.IsType<OkObjectResult>(await ctrl.GetDevices(CancellationToken.None));
+        Assert.IsType<OkObjectResult>(await ctrl.RevokeDevice(Guid.NewGuid(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task GetMe_ReportsDevicePairingEnabled_OnAuthenticatedAndAnonymousResponses()
+    {
+        var repo = new FakeAdminAuthRepo { DevicePairingEnabled = false };
+        var displayOpts = Options.Create(new LiveDisplayOptions());
+        var authCtrl = new AuthController(
+            repo,
+            new TotpService(displayOpts),
+            MakeEpochTracker(),
+            new StubIpBanService(),
+            new StubTurnstileVerifier(),
+            displayOpts,
+            new StubEnv());
+
+        authCtrl.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        var anon = Assert.IsType<UnauthorizedObjectResult>(await authCtrl.GetMe(CancellationToken.None));
+        Assert.Contains("\"devicePairingEnabled\":false", System.Text.Json.JsonSerializer.Serialize(anon.Value));
+
+        authCtrl.ControllerContext = new ControllerContext { HttpContext = WithPrincipal(MakePrincipal(RoleNames.SuperAdmin)) };
+        var authed = Assert.IsType<OkObjectResult>(await authCtrl.GetMe(CancellationToken.None));
+        Assert.Contains("\"devicePairingEnabled\":false", System.Text.Json.JsonSerializer.Serialize(authed.Value));
     }
 
     private static DefaultHttpContext WithPrincipal(PpsPrincipal p)
@@ -353,6 +411,9 @@ public sealed class AdminRestructureTests
 
     private sealed class FakeAdminAuthRepo : IAuthRepository
     {
+        public bool DevicePairingEnabled { get; set; } = true;
+        public Task<bool> IsDevicePairingEnabledAsync(CancellationToken cancellationToken = default) => Task.FromResult(DevicePairingEnabled);
+
         public Task<IReadOnlyList<CustomRoleCatalogItem>> GetCustomRolesCatalogAsync(bool includeDistinctCounts, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<CustomRoleCatalogItem>>([
                 new(10, "CustomDisabled", "Disabled custom role", false, ["pricing.read", "pricing.write"], "\"role-AAAAAAAAAAA=\"", includeDistinctCounts ? 2 : 0)
@@ -395,8 +456,8 @@ public sealed class AdminRestructureTests
         public Task<bool> RejectPairingAsync(Guid pairingId, Guid rejectedBy, string rejectedByUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<(bool Ok, string? Error, DeviceSummary? Device)> ApprovePairingAsync(Guid pairingId, ApprovePairingRequest request, Guid approvedBy, string approvedByUsername, string plainToken, byte[] tokenHash, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<DeviceAuthRecord?> ValidateDeviceTokenAsync(byte[] tokenHash, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<IReadOnlyList<DeviceSummary>> GetDevicesAsync(int staleAlertMinutes, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<(bool Found, long NewEpoch)> RevokeDeviceAsync(Guid deviceId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<DeviceSummary>> GetDevicesAsync(int staleAlertMinutes, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<DeviceSummary>>([]);
+        public Task<(bool Found, long NewEpoch)> RevokeDeviceAsync(Guid deviceId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => Task.FromResult((true, 2L));
         public Task<bool> RecordHeartbeatAsync(Guid deviceId, string revision, string version, CancellationToken cancellationToken) => throw new NotImplementedException();
         public Task<DisplaySettingsRecord?> GetEffectiveDisplaySettingsAsync(int? zoneId, int? locationId, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<(int StatusCode, string Message, DisplaySettingsRecord? Record)> UpsertDisplaySettingsAsync(string scopeType, int scopeId, string revision, string configJson, byte[]? expectedRowVersion, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();

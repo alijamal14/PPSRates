@@ -206,7 +206,7 @@ END");
         var fresh = await _repo.GetUserAccessSnapshotAsync(_operatorId);
         var accTask = _repo.UpdateUserAccessAsync(
             _operatorId,
-            new UpdateUserAccessRequest([RoleNames.Individual], [new("LOCATION", null, 1)], 1, []),
+            new UpdateUserAccessRequest([RoleNames.Branch], [new("LOCATION", null, 1)], 1, []),
             fresh!.AccessEtag,
             _superAdminId,
             "SPCE_SUPER",
@@ -236,7 +236,7 @@ END");
         Assert.Equal(afterAccess.BuiltInRoles, profSave.Snapshot.BuiltInRoles);
 
         // 4. Parallel session limits for two different users do not overwrite each other in GLOBAL:999
-        var u2 = await SeedUserAsync("OP_BOB", "Bob", [RoleNames.Individual], [new("LOCATION", null, 1)], 1);
+        var u2 = await SeedUserAsync("OP_BOB", "Bob", [RoleNames.Branch], [new("LOCATION", null, 1)], 1);
         await Task.WhenAll(
             _repo.SetUserSessionLimitAuditedAsync(_operatorId, 4, "evict_oldest", _superAdminId, "SPCE_SUPER", "127.0.0.1"),
             _repo.SetUserSessionLimitAuditedAsync(u2, 2, "block_new", _superAdminId, "SPCE_SUPER", "127.0.0.1"));
@@ -409,7 +409,7 @@ END");
     {
         await using var db = new SqlConnection(_adminConnStr);
         await db.OpenAsync();
-        Assert.Equal(90, Convert.ToInt32(await ScalarAsync(db, "SELECT MaxAgeDays FROM auth.PasswordPolicy WHERE Id = 1;")));
+        Assert.Equal(90, Convert.ToInt32(await ScalarAsync(db, "SELECT PasswordMaxAgeDays FROM dbo.Companies WHERE CompanyId = 1;")));
 
         async Task<bool> RequiredAsync() => (await _repo.GetUserByIdAsync(_operatorId))!.PasswordChangeRequired;
         Assert.False(await RequiredAsync());
@@ -429,12 +429,12 @@ END");
         Assert.False(await RequiredAsync());
 
         // 0 days = passwords never expire.
-        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET PasswordNeverExpires = 0 WHERE LoginGUID = '{_operatorId}'; UPDATE auth.PasswordPolicy SET MaxAgeDays = 0;");
+        await ExecAsync(db, $"UPDATE dbo.LoginUsers SET PasswordNeverExpires = 0 WHERE LoginGUID = '{_operatorId}'; UPDATE dbo.Companies SET PasswordMaxAgeDays = 0 WHERE CompanyId = 1;");
         Assert.False(await RequiredAsync());
 
         await ExecAsync(db, $"UPDATE dbo.LoginUsers SET CannotChangePassword = 1 WHERE LoginGUID = '{_operatorId}';");
         Assert.True((await _repo.GetUserByIdAsync(_operatorId))!.CannotChangePassword);
-        await ExecAsync(db, "UPDATE auth.PasswordPolicy SET MaxAgeDays = 90;");
+        await ExecAsync(db, "UPDATE dbo.Companies SET PasswordMaxAgeDays = 90 WHERE CompanyId = 1;");
     }
 
     [Fact]
@@ -468,22 +468,43 @@ END");
         var pce = Assert.Single(companies);
         Assert.Equal("Pakistan Currency Exchange", pce.Name);
         Assert.Equal(4, pce.ZoneCount);
+        Assert.True(pce.AllowDevicePairing);
+        Assert.True(await _repo.IsDevicePairingEnabledAsync());
         Assert.Equal("Pakistan Currency Exchange", (await _repo.GetLocationsAsync()).First(l => l.Id == 1).Company);
 
         var renamed = await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest("  Pakistan Currency Exchange Pvt Ltd.  "), _superAdminId, "SPCE_SUPER", "127.0.0.1");
         Assert.Equal(200, renamed.StatusCode);
         Assert.Equal("Pakistan Currency Exchange Pvt Ltd.", renamed.Company!.Name);
+        Assert.True(renamed.Company.AllowDevicePairing);
         Assert.Equal("Pakistan Currency Exchange Pvt Ltd.", (await _repo.GetLocationsAsync()).First(l => l.Id == 1).Company);
         Assert.Equal(1, await CountAsync(@"
 SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_UPDATED' AND EntityId = N'1'
   AND JSON_VALUE(BeforeJson, '$.name') = N'Pakistan Currency Exchange'
   AND JSON_VALUE(AfterJson, '$.name') = N'Pakistan Currency Exchange Pvt Ltd.';"));
 
+        // Toggle AllowDevicePairing off without passing Name, then back on.
+        var disabledPairing = await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest(AllowDevicePairing: false), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, disabledPairing.StatusCode);
+        Assert.Equal("Pakistan Currency Exchange Pvt Ltd.", disabledPairing.Company!.Name);
+        Assert.False(disabledPairing.Company.AllowDevicePairing);
+        Assert.False(await _repo.IsDevicePairingEnabledAsync());
+        Assert.Equal(1, await CountAsync(@"
+SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_UPDATED' AND EntityId = N'1'
+  AND JSON_VALUE(BeforeJson, '$.allowDevicePairing') = N'true'
+  AND JSON_VALUE(AfterJson, '$.allowDevicePairing') = N'false';"));
+
+        var reEnabledPairing = await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest(AllowDevicePairing: true), _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, reEnabledPairing.StatusCode);
+        Assert.True(reEnabledPairing.Company!.AllowDevicePairing);
+        Assert.True(await _repo.IsDevicePairingEnabledAsync());
+
         Assert.Equal(400, (await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest(" "), _superAdminId, "SPCE_SUPER", null)).StatusCode);
+        Assert.Equal(400, (await _repo.UpdateCompanyAsync(1, new UpdateCompanyRequest(), _superAdminId, "SPCE_SUPER", null)).StatusCode);
         Assert.Equal(404, (await _repo.UpdateCompanyAsync(99, new UpdateCompanyRequest("X"), _superAdminId, "SPCE_SUPER", null)).StatusCode);
 
-        // Re-running 015 changes nothing.
+        // Re-running 015 and 019 changes nothing.
         await ExecBatchesAsync(db, await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "015_companies.sql")));
+        await ExecBatchesAsync(db, await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "019_company_device_pairing.sql")));
         Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM dbo.Companies;"));
         Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_CREATED';"));
     }
@@ -511,7 +532,7 @@ SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_UPDATED' AND Entit
         Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE name = N'DisplayType';"));
         Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.sql_modules WHERE definition LIKE N'%DisplayType%';"));
         Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'dbo.LocationZones') AND referenced_object_id = OBJECT_ID(N'dbo.Zones');"));
-        Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles WHERE RoleName IN (N'SuperAdmin', N'Admin', N'Individual');"));
+        Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles WHERE RoleName IN (N'SuperAdmin', N'Admin', N'Branch');"));
         Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles;"));
 
         // Recreate pre-014 state: display-type columns, the composite FK and a removed role with an assignment.
@@ -534,7 +555,7 @@ SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_UPDATED' AND Entit
 INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{_operatorId}', RoleId FROM auth.Roles WHERE RoleName = N'TreasuryAdmin';");
         // A live-style Branch login at location 1, with no other role.
         var branchUserId = await SeedUserAsync("SPCE01IBD2", "Branch login", [], [], 1);
-        await ExecAsync(db, "INSERT INTO auth.Roles (RoleName, Description) VALUES (N'Branch', N'old');");
+        await ExecAsync(db, "IF NOT EXISTS (SELECT 1 FROM auth.Roles WHERE RoleName = N'Branch') INSERT INTO auth.Roles (RoleName, Description) VALUES (N'Branch', N'old');");
         await ExecAsync(db, $@"
 INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{branchUserId}', RoleId FROM auth.Roles WHERE RoleName = N'Branch';");
 

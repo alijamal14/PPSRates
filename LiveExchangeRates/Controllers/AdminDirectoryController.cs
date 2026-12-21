@@ -59,7 +59,7 @@ public sealed class AdminDirectoryController : ControllerBase
         if (principal is null || principal.IsDevice) return Unauthorized(new { ok = false, error = "Authentication required." });
         if (!principal.IsInRole(RoleNames.SuperAdmin)) return Forbid();
         if (ReadOnlyPausedResult() is { } paused) return paused;
-        if (request is null) return BadRequest(new { ok = false, error = "Company name is required." });
+        if (request is null) return BadRequest(new { ok = false, error = "Company update payload is required." });
 
         var res = await _authRepo.UpdateCompanyAsync(companyId, request, principal.LoginGuid, principal.Username, AuthCookieHelper.GetClientIp(HttpContext), cancellationToken);
         if (res.StatusCode != 200)
@@ -294,7 +294,7 @@ public sealed class AdminDirectoryController : ControllerBase
         if (request.Roles is not { Count: > 0 } || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r)))
             return BadRequest(new { ok = false, error = "Choose a built-in role before creating an account." });
         var derived = RoleScopeRules.Derive(request.Roles, request.LocationsId);
-        if (derived is null) return BadRequest(new { ok = false, error = "Individual users need a branch." });
+        if (derived is null) return BadRequest(new { ok = false, error = "Branch users need a branch." });
         request = request with { Scopes = derived };
 
         var hash = PasswordHasher.Hash(request.Password);
@@ -337,7 +337,7 @@ public sealed class AdminDirectoryController : ControllerBase
             || request.Status is not (0 or 1))
             return BadRequest(new { ok = false, error = "Invalid role or status." });
         var derived = RoleScopeRules.Derive(request.Roles, request.LocationsId);
-        if (derived is null) return BadRequest(new { ok = false, error = "Individual users need a branch." });
+        if (derived is null) return BadRequest(new { ok = false, error = "Branch users need a branch." });
         request = request with { Scopes = derived };
 
         var res = await _authRepo.UpdateUserRolesLegacyAsync(
