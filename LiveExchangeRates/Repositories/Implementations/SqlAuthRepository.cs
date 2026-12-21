@@ -144,57 +144,20 @@ WHERE NOT EXISTS(SELECT 1 FROM auth.CustomRoles C WHERE C.RoleId=R.RoleId) AND U
         }
 
         var scopes = new List<UserScopeEntry>();
-        var hasGlobal = false;
+        var hasGlobal = roles.Any(r => !string.Equals(r, "Branch", StringComparison.OrdinalIgnoreCase));
         var zoneIds = new HashSet<int>();
         var locationIds = new HashSet<int>();
 
-        await using (var scopeCmd = conn.CreateCommand())
+        if (hasGlobal)
         {
-            scopeCmd.CommandText = @"
-SELECT US.ScopeType, US.ZoneId, US.LocationId, LZ.ZoneId AS ResolvedLocZoneId
-FROM auth.UserScopes AS US
-LEFT JOIN dbo.LocationZones AS LZ ON US.ScopeType = 'LOCATION' AND US.LocationId = LZ.LocationId
-WHERE US.LoginGUID = @LoginGUID;";
-            AddGuidParam(scopeCmd, "@LoginGUID", loginGuid);
-            await using var sr = await scopeCmd.ExecuteReaderAsync(cancellationToken);
-            var seenScopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            while (await sr.ReadAsync(cancellationToken))
-            {
-                var st = sr.GetString(0).Trim().ToUpperInvariant();
-                int? zId = sr.IsDBNull(1) ? null : sr.GetInt32(1);
-                int? lId = sr.IsDBNull(2) ? null : sr.GetInt32(2);
-                int? resolvedLocZone = sr.IsDBNull(3) ? null : sr.GetInt32(3);
-
-                var dedupKey = $"{st}:{zId}:{lId}";
-                if (seenScopes.Add(dedupKey))
-                {
-                    scopes.Add(new UserScopeEntry(st, zId, lId));
-                }
-
-                if (st == "ALL")
-                {
-                    hasGlobal = true;
-                }
-                else if (st == "ZONE" && zId.HasValue)
-                {
-                    zoneIds.Add(zId.Value);
-                }
-                else if (st == "LOCATION" && lId.HasValue)
-                {
-                    locationIds.Add(lId.Value);
-                    if (resolvedLocZone.HasValue)
-                    {
-                        zoneIds.Add(resolvedLocZone.Value);
-                    }
-                }
-            }
+            scopes.Add(new UserScopeEntry("ALL", null, null));
         }
-
-        if (primaryLocationId.HasValue && !hasGlobal)
+        else if (primaryLocationId.HasValue)
         {
+            scopes.Add(new UserScopeEntry("LOCATION", null, primaryLocationId.Value));
             locationIds.Add(primaryLocationId.Value);
             await using var locZoneCmd = conn.CreateCommand();
-            locZoneCmd.CommandText = "SELECT ZoneId FROM dbo.LocationZones WHERE LocationId = @LocationId;";
+            locZoneCmd.CommandText = "SELECT ZoneId FROM dbo.Locations WHERE Id = @LocationId AND ZoneId IS NOT NULL;";
             AddIntParam(locZoneCmd, "@LocationId", primaryLocationId.Value);
             await using var lzr = await locZoneCmd.ExecuteReaderAsync(cancellationToken);
             while (await lzr.ReadAsync(cancellationToken))
@@ -353,9 +316,9 @@ WHERE S.TokenHash = @TokenHash
         var grants=new List<Grant>();
         await using (var grantCmd = conn.CreateCommand())
         {
-            grantCmd.CommandText = @"SELECT DISTINCT P.PermissionKey,S.ScopeType,S.ScopeId
-FROM auth.RoleScopes S JOIN auth.CustomRoles R ON R.RoleId=S.RoleId AND R.Enabled=1
-JOIN auth.RolePermissions P ON P.RoleId=S.RoleId WHERE S.LoginGUID=@Guid";
+            grantCmd.CommandText = @"SELECT DISTINCT P.PermissionKey, 'ALL' AS ScopeType, 0 AS ScopeId
+FROM auth.UserRoles UR JOIN auth.CustomRoles R ON R.RoleId=UR.RoleId AND R.Enabled=1
+JOIN auth.RolePermissions P ON P.RoleId=UR.RoleId WHERE UR.LoginGUID=@Guid";
             AddGuidParam(grantCmd,"@Guid",loginGuid);
             await using var reader = await grantCmd.ExecuteReaderAsync(cancellationToken);
             while(await reader.ReadAsync(cancellationToken))
@@ -695,9 +658,10 @@ VALUES (@PairingId, @Code, @DeviceId, @RequestedName, 'PENDING', @ExpiresAtUtc);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
 SELECT P.Status, P.IssuedTokenPlain, P.DeviceId, P.ExpiresAtUtc,
-       D.Name, D.LocationId, D.ZoneId, D.Status AS DeviceStatus, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
+       D.Name, D.LocationId, L.ZoneId, D.Status AS DeviceStatus, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
 FROM auth.DevicePairings AS P
 LEFT JOIN auth.Devices AS D ON P.DeviceId = D.DeviceId
+LEFT JOIN dbo.Locations AS L ON D.LocationId = L.Id
 WHERE P.PairingId = @PairingId;";
         AddGuidParam(cmd, "@PairingId", pairingId);
 
@@ -762,11 +726,12 @@ WHERE P.PairingId = @PairingId;";
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-SELECT PairingId, Code, DeviceId, RequestedName, Status, LocationId, ZoneId, CreatedAtUtc, ExpiresAtUtc
-FROM auth.DevicePairings
-WHERE (Status = 'PENDING' AND ExpiresAtUtc > SYSUTCDATETIME())
-   OR (Status = 'APPROVED' AND ExpiresAtUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME()))
-ORDER BY CreatedAtUtc DESC;";
+SELECT P.PairingId, P.Code, P.DeviceId, P.RequestedName, P.Status, P.LocationId, L.ZoneId, P.CreatedAtUtc, P.ExpiresAtUtc
+FROM auth.DevicePairings AS P
+LEFT JOIN dbo.Locations AS L ON P.LocationId = L.Id
+WHERE (P.Status = 'PENDING' AND P.ExpiresAtUtc > SYSUTCDATETIME())
+   OR (P.Status = 'APPROVED' AND P.ExpiresAtUtc > DATEADD(MINUTE, -5, SYSUTCDATETIME()))
+ORDER BY P.CreatedAtUtc DESC;";
         var list = new List<DevicePairingSummary>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await r.ReadAsync(cancellationToken))
@@ -901,8 +866,8 @@ WHERE L.Id = @LocationId;";
             await using (var binding = conn.CreateCommand())
             {
                 binding.Transaction = tx;
-                binding.CommandText = @"SELECT COUNT(*) FROM dbo.LocationZones WITH (HOLDLOCK)
-WHERE LocationId=@Loc AND ZoneId=@Zone";
+                binding.CommandText = @"SELECT COUNT(*) FROM dbo.Locations WITH (HOLDLOCK)
+WHERE Id=@Loc AND ZoneId=@Zone";
                 AddIntParam(binding,"@Loc",request.LocationId);
                 AddIntParam(binding,"@Zone",request.ZoneId);
                 if ((int)(await binding.ExecuteScalarAsync(cancellationToken))! == 0)
@@ -914,10 +879,9 @@ WHERE LocationId=@Loc AND ZoneId=@Zone";
             {
                 prior.Transaction = tx;
                 prior.CommandText = @"SELECT COUNT(*) FROM auth.Devices WITH (UPDLOCK,HOLDLOCK)
-WHERE DeviceId=@Id AND (LocationId<>@Loc OR ZoneId<>@Zone)";
+WHERE DeviceId=@Id AND LocationId<>@Loc";
                 AddGuidParam(prior,"@Id",targetDeviceId);
                 AddIntParam(prior,"@Loc",request.LocationId);
-                AddIntParam(prior,"@Zone",request.ZoneId);
                 if ((int)(await prior.ExecuteScalarAsync(cancellationToken))! != 0)
                     return (false,"Use a new pairing for a different branch or zone.",null);
             }
@@ -932,20 +896,19 @@ WHERE DeviceId=@Id AND (LocationId<>@Loc OR ZoneId<>@Zone)";
 IF EXISTS (SELECT 1 FROM auth.Devices WHERE DeviceId = @DeviceId)
 BEGIN
     UPDATE auth.Devices
-    SET Name = @Name, LocationId = @LocationId, ZoneId = @ZoneId,
+    SET Name = @Name, LocationId = @LocationId,
         AppliedRevision = NULL, AppVersion = NULL, HeartbeatAtUtc = NULL,
         TokenHash = @TokenHash, Status = 'ACTIVE', PairedBy = @PairedBy, PairedAtUtc = SYSUTCDATETIME()
     WHERE DeviceId = @DeviceId;
 END
 ELSE
 BEGIN
-    INSERT INTO auth.Devices (DeviceId, Name, LocationId, ZoneId, TokenHash, Status, PairedBy)
-    VALUES (@DeviceId, @Name, @LocationId, @ZoneId, @TokenHash, 'ACTIVE', @PairedBy);
+    INSERT INTO auth.Devices (DeviceId, Name, LocationId, TokenHash, Status, PairedBy)
+    VALUES (@DeviceId, @Name, @LocationId, @TokenHash, 'ACTIVE', @PairedBy);
 END";
                 AddGuidParam(devCmd, "@DeviceId", targetDeviceId);
                 AddParam(devCmd, "@Name", deviceName);
                 AddIntParam(devCmd, "@LocationId", request.LocationId);
-                AddIntParam(devCmd, "@ZoneId", request.ZoneId);
                 AddBytesParam(devCmd, "@TokenHash", tokenHash);
                 AddGuidParam(devCmd, "@PairedBy", approvedBy);
                 await devCmd.ExecuteNonQueryAsync(cancellationToken);
@@ -959,7 +922,6 @@ UPDATE auth.DevicePairings
 SET DeviceId = @DeviceId,
     Status = 'APPROVED',
     LocationId = @LocationId,
-    ZoneId = @ZoneId,
     ApprovedBy = @ApprovedBy,
     ApprovedAtUtc = SYSUTCDATETIME(),
     IssuedTokenPlain = @IssuedToken
@@ -967,7 +929,6 @@ WHERE PairingId = @PairingId;";
                 AddGuidParam(updPair, "@PairingId", pairingId);
                 AddGuidParam(updPair, "@DeviceId", targetDeviceId);
                 AddIntParam(updPair, "@LocationId", request.LocationId);
-                AddIntParam(updPair, "@ZoneId", request.ZoneId);
                 AddGuidParam(updPair, "@ApprovedBy", approvedBy);
                 AddParam(updPair, "@IssuedToken", plainToken);
                 await updPair.ExecuteNonQueryAsync(cancellationToken);
@@ -1005,9 +966,10 @@ WHERE PairingId = @PairingId;";
         await using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
-SELECT TOP 1 DeviceId, Name, LocationId, ZoneId, Status, PairedAtUtc, LastSeenAtUtc, LastIp
-FROM auth.Devices
-WHERE TokenHash = @TokenHash AND Status = 'ACTIVE';";
+SELECT TOP 1 D.DeviceId, D.Name, D.LocationId, L.ZoneId, D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp
+FROM auth.Devices AS D
+JOIN dbo.Locations AS L ON D.LocationId = L.Id
+WHERE D.TokenHash = @TokenHash AND D.Status = 'ACTIVE';";
             AddBytesParam(cmd, "@TokenHash", tokenHash);
             await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
             if (!await r.ReadAsync(cancellationToken))
@@ -1057,11 +1019,11 @@ WHERE TokenHash = @TokenHash AND Status = 'ACTIVE';";
         await using var conn = await _connectionFactory.CreateOpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-SELECT D.DeviceId, D.Name, D.LocationId, ISNULL(L.Location, ''), D.ZoneId, ISNULL(Z.ZoneName, ''),
+SELECT D.DeviceId, D.Name, D.LocationId, ISNULL(L.Location, ''), L.ZoneId, ISNULL(Z.ZoneName, ''),
        D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, D.AppliedRevision, D.AppVersion, D.HeartbeatAtUtc
 FROM auth.Devices AS D
 LEFT JOIN dbo.Locations AS L ON D.LocationId = L.Id
-LEFT JOIN dbo.Zones AS Z ON D.ZoneId = Z.ZoneID
+LEFT JOIN dbo.Zones AS Z ON L.ZoneId = Z.ZoneID
 ORDER BY D.Status ASC, D.PairedAtUtc DESC;";
 
         var now = DateTime.UtcNow;
@@ -1371,29 +1333,29 @@ ORDER BY L.Id;";
             }
         }
 
-        var deviceCounts = new Dictionary<(int LocationId, int ZoneId), (int Active, int Revoked)>();
+        var deviceCounts = new Dictionary<int, (int Active, int Revoked)>();
         await using (var dCmd = conn.CreateCommand())
         {
             dCmd.CommandText = @"
-SELECT LocationId, ZoneId,
+SELECT LocationId,
        SUM(CASE WHEN Status = N'ACTIVE' THEN 1 ELSE 0 END) AS ActiveCount,
        SUM(CASE WHEN Status = N'REVOKED' THEN 1 ELSE 0 END) AS RevokedCount
 FROM auth.Devices
-GROUP BY LocationId, ZoneId;";
+GROUP BY LocationId;";
             await using var dr = await dCmd.ExecuteReaderAsync(cancellationToken);
             while (await dr.ReadAsync(cancellationToken))
             {
-                deviceCounts[(dr.GetInt32(0), dr.GetInt32(1))] = (dr.GetInt32(2), dr.GetInt32(3));
+                deviceCounts[dr.GetInt32(0)] = (dr.GetInt32(1), dr.GetInt32(2));
             }
         }
 
         await using (var zCmd = conn.CreateCommand())
         {
             zCmd.CommandText = @"
-SELECT LZ.LocationId, LZ.ZoneId, ISNULL(Z.ZoneName, '')
-FROM dbo.LocationZones AS LZ
-JOIN dbo.Zones AS Z ON LZ.ZoneId = Z.ZoneID
-ORDER BY LZ.LocationId, LZ.ZoneId;";
+SELECT L.Id, L.ZoneId, ISNULL(Z.ZoneName, '')
+FROM dbo.Locations AS L
+JOIN dbo.Zones AS Z ON L.ZoneId = Z.ZoneID
+ORDER BY L.Id;";
             await using var zr = await zCmd.ExecuteReaderAsync(cancellationToken);
             while (await zr.ReadAsync(cancellationToken))
             {
@@ -1401,9 +1363,8 @@ ORDER BY LZ.LocationId, LZ.ZoneId;";
                 var zoneId = zr.GetInt32(1);
                 if (locations.TryGetValue(locId, out var entry))
                 {
-                    deviceCounts.TryGetValue((locId, zoneId), out var counts);
-                    var isPrimary = entry.PrimaryZoneId.HasValue && entry.PrimaryZoneId.Value == zoneId;
-                    entry.Zones.Add(new LocationZoneBinding(locId, zoneId, zr.GetString(2).Trim(), isPrimary, counts.Active, counts.Revoked));
+                    deviceCounts.TryGetValue(locId, out var counts);
+                    entry.Zones.Add(new LocationZoneBinding(locId, zoneId, zr.GetString(2).Trim(), IsPrimary: true, counts.Active, counts.Revoked));
                 }
             }
         }
@@ -1461,24 +1422,6 @@ VALUES (@Id, @Location, @ZoneId, SYSUTCDATETIME(), @Status);";
                 AddNullableIntParam(insCmd, "@ZoneId", request.PrimaryZoneId);
                 AddIntParam(insCmd, "@Status", request.Status);
                 await insCmd.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            if (request.PrimaryZoneId.HasValue)
-            {
-                await using var syncCmd = conn.CreateCommand();
-                syncCmd.Transaction = tx;
-                syncCmd.CommandText = @"
-IF EXISTS (SELECT 1 FROM dbo.Zones WHERE ZoneID = @ZoneId) AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId)
-BEGIN
-    INSERT INTO dbo.LocationZones (LocationId, ZoneId) VALUES (@LocationId, @ZoneId);
-END
-ELSE IF EXISTS (SELECT 1 FROM dbo.Zones WHERE ZoneID = @ZoneId) AND NOT EXISTS (SELECT 1 FROM dbo.LocationZones WHERE LocationId = @LocationId AND ZoneId = @ZoneId)
-BEGIN
-    THROW 50020, N'Use Change zone to move a branch to another zone.', 1;
-END";
-                AddIntParam(syncCmd, "@LocationId", locId);
-                AddIntParam(syncCmd, "@ZoneId", request.PrimaryZoneId.Value);
-                await syncCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
             var afterJson = JsonSerializer.Serialize(new { locId, request.Location, request.PrimaryZoneId, request.Status });
@@ -1551,34 +1494,24 @@ JOIN auth.Roles AS R ON UR.RoleId = R.RoleId;";
             }
         }
 
-        var scopesByUser = new Dictionary<Guid, List<UserScopeEntry>>();
-        await using (var sCmd = conn.CreateCommand())
-        {
-            sCmd.CommandText = "SELECT LoginGUID, ScopeType, ZoneId, LocationId FROM auth.UserScopes;";
-            await using var sr = await sCmd.ExecuteReaderAsync(cancellationToken);
-            while (await sr.ReadAsync(cancellationToken))
-            {
-                var g = sr.GetGuid(0);
-                if (!scopesByUser.TryGetValue(g, out var list))
-                {
-                    list = [];
-                    scopesByUser[g] = list;
-                }
-                list.Add(new UserScopeEntry(sr.GetString(1), sr.IsDBNull(2) ? null : sr.GetInt32(2), sr.IsDBNull(3) ? null : sr.GetInt32(3)));
-            }
-        }
-
         return users
-            .Select(u => new AdminUserSummary(
-                u.Guid,
-                u.Username,
-                u.DisplayName,
-                u.LocationsId,
-                u.Status,
-                u.HasPassword,
-                u.TotpEnabled,
-                rolesByUser.TryGetValue(u.Guid, out var rl) ? rl : [],
-                scopesByUser.TryGetValue(u.Guid, out var sc) ? sc : []))
+            .Select(u =>
+            {
+                var userRoles = rolesByUser.TryGetValue(u.Guid, out var rl) ? rl : [];
+                IReadOnlyList<UserScopeEntry> derivedScopes = userRoles.Any(r => !string.Equals(r, "Branch", StringComparison.OrdinalIgnoreCase))
+                    ? [new UserScopeEntry("ALL", null, null)]
+                    : (u.LocationsId.HasValue ? [new UserScopeEntry("LOCATION", null, u.LocationsId.Value)] : []);
+                return new AdminUserSummary(
+                    u.Guid,
+                    u.Username,
+                    u.DisplayName,
+                    u.LocationsId,
+                    u.Status,
+                    u.HasPassword,
+                    u.TotpEnabled,
+                    userRoles,
+                    derivedScopes);
+            })
             .ToArray();
     }
 
@@ -1721,7 +1654,7 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
         await using (var del = conn.CreateCommand())
         {
             del.Transaction = tx;
-            del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid AND RoleId NOT IN (SELECT RoleId FROM auth.CustomRoles); DELETE FROM auth.UserScopes WHERE LoginGUID = @Guid;";
+            del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid AND RoleId NOT IN (SELECT RoleId FROM auth.CustomRoles);";
             AddGuidParam(del, "@Guid", loginGuid);
             await del.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -1737,23 +1670,6 @@ SELECT @Guid, RoleId, @AssignedBy FROM auth.Roles WHERE RoleName = @RoleName;";
             AddParam(insRole, "@RoleName", roleName.Trim());
             AddNullableGuidParam(insRole, "@AssignedBy", actorGuid);
             if(await insRole.ExecuteNonQueryAsync(cancellationToken)!=1) throw new InvalidOperationException("Missing built-in role.");
-        }
-
-        foreach (var scope in scopes)
-        {
-            var st = scope.ScopeType.Trim().ToUpperInvariant();
-            if (st is not ("ALL" or "ZONE" or "LOCATION")) continue;
-
-            await using var insScope = conn.CreateCommand();
-            insScope.Transaction = tx;
-            insScope.CommandText = @"
-INSERT INTO auth.UserScopes (LoginGUID, ScopeType, ZoneId, LocationId)
-VALUES (@Guid, @ScopeType, @ZoneId, @LocationId);";
-            AddGuidParam(insScope, "@Guid", loginGuid);
-            AddParam(insScope, "@ScopeType", st);
-            AddNullableIntParam(insScope, "@ZoneId", st == "ZONE" ? scope.ZoneId : null);
-            AddNullableIntParam(insScope, "@LocationId", st == "LOCATION" ? scope.LocationId : null);
-            await insScope.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 

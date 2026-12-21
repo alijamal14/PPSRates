@@ -250,23 +250,13 @@ ORDER BY R.RoleName;";
         }
 
         var scopes = new List<UserScopeEntry>();
-        await using (var sCmd = conn.CreateCommand())
+        if (builtInRoles.Any(r => !string.Equals(r, "Branch", StringComparison.OrdinalIgnoreCase)))
         {
-            sCmd.Transaction = tx;
-            sCmd.CommandText = @"
-SELECT ScopeType, ZoneId, LocationId
-FROM auth.UserScopes
-WHERE LoginGUID = @LoginGUID
-ORDER BY ScopeType, ZoneId, LocationId;";
-            AddGuidParam(sCmd, "@LoginGUID", loginGuid);
-            await using var sr = await sCmd.ExecuteReaderAsync(ct);
-            while (await sr.ReadAsync(ct))
-            {
-                scopes.Add(new UserScopeEntry(
-                    sr.GetString(0).Trim().ToUpperInvariant(),
-                    sr.IsDBNull(1) ? null : sr.GetInt32(1),
-                    sr.IsDBNull(2) ? null : sr.GetInt32(2)));
-            }
+            scopes.Add(new UserScopeEntry("ALL", null, null));
+        }
+        else if (locationsId.HasValue)
+        {
+            scopes.Add(new UserScopeEntry("LOCATION", null, locationsId.Value));
         }
 
         var customGrants = new List<UserCustomGrantEntry>();
@@ -274,12 +264,12 @@ ORDER BY ScopeType, ZoneId, LocationId;";
         {
             gCmd.Transaction = tx;
             gCmd.CommandText = @"
-SELECT RS.RoleId, R.RoleName, C.Enabled, C.Revision, RS.ScopeType, RS.ScopeId
-FROM auth.RoleScopes AS RS
-JOIN auth.Roles AS R ON R.RoleId = RS.RoleId
-JOIN auth.CustomRoles AS C ON C.RoleId = RS.RoleId
-WHERE RS.LoginGUID = @LoginGUID
-ORDER BY R.RoleName, RS.ScopeType, RS.ScopeId;";
+SELECT UR.RoleId, R.RoleName, C.Enabled, C.Revision, 'ALL' AS ScopeType, 0 AS ScopeId
+FROM auth.UserRoles AS UR
+JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
+JOIN auth.CustomRoles AS C ON C.RoleId = UR.RoleId
+WHERE UR.LoginGUID = @LoginGUID
+ORDER BY R.RoleName;";
             AddGuidParam(gCmd, "@LoginGUID", loginGuid);
             await using var gr = await gCmd.ExecuteReaderAsync(ct);
             while (await gr.ReadAsync(ct))
@@ -531,10 +521,7 @@ WHERE LoginGUID = @Guid;";
             await using (var del = conn.CreateCommand())
             {
                 del.Transaction = tx;
-                del.CommandText = @"
-DELETE FROM auth.RoleScopes WHERE LoginGUID = @Guid;
-DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid;
-DELETE FROM auth.UserScopes WHERE LoginGUID = @Guid;";
+                del.CommandText = "DELETE FROM auth.UserRoles WHERE LoginGUID = @Guid;";
                 AddGuidParam(del, "@Guid", loginGuid);
                 await del.ExecuteNonQueryAsync(cancellationToken);
             }
@@ -555,20 +542,6 @@ SELECT @Guid, RoleId, @AssignedBy FROM auth.Roles WHERE RoleName = @RoleName;";
                 }
             }
 
-            foreach (var scope in normalizedScopes)
-            {
-                await using var insScope = conn.CreateCommand();
-                insScope.Transaction = tx;
-                insScope.CommandText = @"
-INSERT INTO auth.UserScopes (LoginGUID, ScopeType, ZoneId, LocationId)
-VALUES (@Guid, @ScopeType, @ZoneId, @LocationId);";
-                AddGuidParam(insScope, "@Guid", loginGuid);
-                AddParam(insScope, "@ScopeType", scope.ScopeType);
-                AddNullableIntParam(insScope, "@ZoneId", scope.ScopeType == "ZONE" ? scope.ZoneId : null);
-                AddNullableIntParam(insScope, "@LocationId", scope.ScopeType == "LOCATION" ? scope.LocationId : null);
-                await insScope.ExecuteNonQueryAsync(cancellationToken);
-            }
-
             foreach (var customRoleId in normalizedGrants.Select(g => g.RoleId).Distinct())
             {
                 await using var insCr = conn.CreateCommand();
@@ -578,18 +551,6 @@ VALUES (@Guid, @ScopeType, @ZoneId, @LocationId);";
                 AddIntParam(insCr, "@RoleId", customRoleId);
                 AddGuidParam(insCr, "@AssignedBy", actorGuid);
                 await insCr.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            foreach (var grant in normalizedGrants)
-            {
-                await using var insGrant = conn.CreateCommand();
-                insGrant.Transaction = tx;
-                insGrant.CommandText = "INSERT INTO auth.RoleScopes (LoginGUID, RoleId, ScopeType, ScopeId) VALUES (@Guid, @RoleId, @ScopeType, @ScopeId);";
-                AddGuidParam(insGrant, "@Guid", loginGuid);
-                AddIntParam(insGrant, "@RoleId", grant.RoleId);
-                AddParam(insGrant, "@ScopeType", grant.Scope);
-                AddIntParam(insGrant, "@ScopeId", grant.ScopeId);
-                await insGrant.ExecuteNonQueryAsync(cancellationToken);
             }
 
             long newEpoch;
@@ -944,11 +905,7 @@ WHERE LoginGUID = @Guid;";
             ? @"
 SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), C.Enabled, C.Revision,
        (SELECT STRING_AGG(P.PermissionKey, ',') FROM auth.RolePermissions AS P WHERE P.RoleId = R.RoleId) AS Perms,
-       (SELECT COUNT(DISTINCT LoginGUID) FROM (
-            SELECT RS.LoginGUID FROM auth.RoleScopes AS RS WHERE RS.RoleId = R.RoleId
-            UNION
-            SELECT UR.LoginGUID FROM auth.UserRoles AS UR WHERE UR.RoleId = R.RoleId
-       ) AS Assigned) AS AssigneeCount
+       (SELECT COUNT(DISTINCT UR.LoginGUID) FROM auth.UserRoles AS UR WHERE UR.RoleId = R.RoleId) AS AssigneeCount
 FROM auth.Roles AS R
 JOIN auth.CustomRoles AS C ON C.RoleId = R.RoleId
 ORDER BY R.RoleName;"
@@ -1154,11 +1111,7 @@ WHERE EXISTS (SELECT 1 FROM auth.UserRoles AS UR WHERE UR.RoleId = @RoleId AND U
                 readBack.Transaction = tx;
                 readBack.CommandText = @"
 SELECT C.Revision,
-       (SELECT COUNT(DISTINCT LoginGUID) FROM (
-            SELECT RS.LoginGUID FROM auth.RoleScopes AS RS WHERE RS.RoleId = @RoleId
-            UNION
-            SELECT UR.LoginGUID FROM auth.UserRoles AS UR WHERE UR.RoleId = @RoleId
-       ) AS A)
+       (SELECT COUNT(DISTINCT UR.LoginGUID) FROM auth.UserRoles AS UR WHERE UR.RoleId = @RoleId)
 FROM auth.CustomRoles AS C WHERE C.RoleId = @RoleId;";
                 AddIntParam(readBack, "@RoleId", targetRoleId);
                 await using var rr = await readBack.ExecuteReaderAsync(cancellationToken);
@@ -1240,9 +1193,7 @@ WHERE R.RoleId = @RoleId;";
             await using (var usedCmd = conn.CreateCommand())
             {
                 usedCmd.Transaction = tx;
-                usedCmd.CommandText = @"
-SELECT (SELECT COUNT(1) FROM auth.UserRoles WITH (UPDLOCK, HOLDLOCK) WHERE RoleId = @RoleId)
-     + (SELECT COUNT(1) FROM auth.RoleScopes WITH (UPDLOCK, HOLDLOCK) WHERE RoleId = @RoleId);";
+                usedCmd.CommandText = "SELECT COUNT(1) FROM auth.UserRoles WITH (UPDLOCK, HOLDLOCK) WHERE RoleId = @RoleId;";
                 AddIntParam(usedCmd, "@RoleId", roleId);
                 if (Convert.ToInt32(await usedCmd.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0)
                 {
@@ -1476,15 +1427,6 @@ VALUES (@Id, @Location, @ZoneId, SYSUTCDATETIME(), @Status);";
                 await insLoc.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            await using (var insLink = conn.CreateCommand())
-            {
-                insLink.Transaction = tx;
-                insLink.CommandText = "INSERT INTO dbo.LocationZones (LocationId, ZoneId) VALUES (@LocId, @ZoneId);";
-                AddIntParam(insLink, "@LocId", locId);
-                AddIntParam(insLink, "@ZoneId", primaryZoneId);
-                await insLink.ExecuteNonQueryAsync(cancellationToken);
-            }
-
             var afterJson = JsonSerializer.Serialize(new { locId, location = cleanName, primaryZoneId, status = request.Status == 0 ? 0 : 1 });
             await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "LOCATION_CREATED", "LOCATION", locId.ToString(CultureInfo.InvariantCulture), null, afterJson, ipAddress, null, cancellationToken);
             await tx.CommitAsync(cancellationToken);
@@ -1511,27 +1453,19 @@ VALUES (@Id, @Location, @ZoneId, SYSUTCDATETIME(), @Status);";
         await using var tx = await conn.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
         try
         {
+            int? currentZoneId = null;
             await using (var locCmd = conn.CreateCommand())
             {
                 locCmd.Transaction = tx;
                 locCmd.CommandText = "SELECT ZoneId FROM dbo.Locations WITH (UPDLOCK, HOLDLOCK) WHERE Id = @LocationId;";
                 AddIntParam(locCmd, "@LocationId", locationId);
-                if (await locCmd.ExecuteScalarAsync(cancellationToken) is null)
+                await using var reader = await locCmd.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken))
                 {
                     await tx.RollbackAsync(cancellationToken);
                     return new BranchLinkResult(404, "LOCATION_NOT_FOUND", $"Branch #{locationId} not found.");
                 }
-            }
-
-            // A branch has at most one link, so this is the row a change replaces.
-            int? currentZoneId = null;
-            await using (var curCmd = conn.CreateCommand())
-            {
-                curCmd.Transaction = tx;
-                curCmd.CommandText = "SELECT ZoneId FROM dbo.LocationZones WITH (UPDLOCK, HOLDLOCK) WHERE LocationId = @LocationId;";
-                AddIntParam(curCmd, "@LocationId", locationId);
-                await using var reader = await curCmd.ExecuteReaderAsync(cancellationToken);
-                if (await reader.ReadAsync(cancellationToken))
+                if (!reader.IsDBNull(0))
                 {
                     currentZoneId = reader.GetInt32(0);
                 }
@@ -1557,9 +1491,7 @@ VALUES (@Id, @Location, @ZoneId, SYSUTCDATETIME(), @Status);";
                 await using (var ins = conn.CreateCommand())
                 {
                     ins.Transaction = tx;
-                    ins.CommandText = @"
-INSERT INTO dbo.LocationZones (LocationId, ZoneId) VALUES (@LocationId, @ZoneId);
-UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
+                    ins.CommandText = "UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
                     AddIntParam(ins, "@LocationId", locationId);
                     AddIntParam(ins, "@ZoneId", request.ZoneId);
                     await ins.ExecuteNonQueryAsync(cancellationToken);
@@ -1607,18 +1539,15 @@ UPDATE dbo.Locations SET ZoneId = @ZoneId WHERE Id = @LocationId;";
                 return new BranchLinkResult(409, "STALE_BRANCH_LINK", "Another change modified this branch's zone. Reload and review before changing it.");
             }
 
-            // The device FK cascades the ZoneId change to auth.Devices (see migration 013).
+            // Devices and pairings derive their zone from dbo.Locations.ZoneId via LocationId.
             await using (var upd = conn.CreateCommand())
             {
                 upd.Transaction = tx;
                 upd.CommandText = @"
-UPDATE dbo.LocationZones SET ZoneId = @NewZoneId WHERE LocationId = @LocationId AND ZoneId = @OldZoneId;
 UPDATE dbo.Locations SET ZoneId = @NewZoneId WHERE Id = @LocationId;
-UPDATE auth.DevicePairings SET ZoneId = @NewZoneId WHERE LocationId = @LocationId AND ZoneId = @OldZoneId AND Status IN (N'PENDING', N'APPROVED');
-IF EXISTS (SELECT 1 FROM auth.Devices WHERE LocationId = @LocationId AND ZoneId = @NewZoneId)
+IF EXISTS (SELECT 1 FROM auth.Devices WHERE LocationId = @LocationId)
     UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME() WHERE Id = 1;";
                 AddIntParam(upd, "@LocationId", locationId);
-                AddIntParam(upd, "@OldZoneId", currentZoneId.Value);
                 AddIntParam(upd, "@NewZoneId", request.ZoneId);
                 await upd.ExecuteNonQueryAsync(cancellationToken);
             }

@@ -141,7 +141,8 @@ app.MapControllers();
 
 app.MapGet("/health", (ILiveDisplaySnapshotStore store, ILiveDisplayStreamHub streamHub) =>
 {
-    var snapshot = store.PeekSnapshot();
+    var snapshot = store.PeekSnapshot()
+        ?? store.PeekZones().Select(z => store.PeekZoneSnapshot(z.ZoneId)).FirstOrDefault(s => s is not null);
     var nowUtc = DateTime.UtcNow;
     if (snapshot is null)
     {

@@ -221,7 +221,9 @@ ORDER BY A.AuditId DESC OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY;",
         var roleCatalog = await auth.GetCustomRolesCatalogAsync(includeDistinctCounts: true, ct);
         await using var c = await db.CreateOpenConnectionAsync(ct);
         await using var cmd = Query(c, null, @"
-SELECT LoginGUID,RoleId,ScopeType,ScopeId FROM auth.RoleScopes;
+SELECT UR.LoginGUID, UR.RoleId, 'ALL' AS ScopeType, 0 AS ScopeId
+FROM auth.UserRoles AS UR
+JOIN auth.CustomRoles AS C ON C.RoleId = UR.RoleId;
 SELECT S.LoginGUID,S.LastSeenAtUtc,S.IpAddress,S.SessionId,S.CreatedAtUtc,S.UserAgent FROM auth.Sessions S JOIN dbo.LoginUsers U ON S.LoginGUID=U.LoginGUID
 WHERE S.SecurityStamp=U.SecurityStamp AND S.RevokedAtUtc IS NULL AND S.ExpiresAtUtc>SYSUTCDATETIME()
 AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;

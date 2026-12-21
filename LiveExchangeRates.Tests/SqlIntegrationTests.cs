@@ -386,7 +386,7 @@ END");
         {
             await using var db = new SqlConnection(_adminConnStr);
             await db.OpenAsync();
-            await using var cmd = new SqlCommand("SELECT ZoneId FROM auth.Devices WHERE DeviceId = @Id;", db);
+            await using var cmd = new SqlCommand("SELECT L.ZoneId FROM auth.Devices AS D JOIN dbo.Locations AS L ON D.LocationId = L.Id WHERE D.DeviceId = @Id;", db);
             cmd.Parameters.AddWithValue("@Id", deviceId);
             return Convert.ToInt32(await cmd.ExecuteScalarAsync());
         }
@@ -528,77 +528,27 @@ SELECT COUNT(1) FROM audit.ChangeLog WHERE Action = N'COMPANY_UPDATED' AND Entit
             return Convert.ToInt32(await cmd.ExecuteScalarAsync());
         }
 
-        // After the suite's migrations: no DisplayType anywhere, the branch link points at the zone, three roles.
+        // After the suite's migrations: no DisplayType, no LocationZones, no UserScopes, normalized FKs, three roles.
         Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE name = N'DisplayType';"));
         Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.sql_modules WHERE definition LIKE N'%DisplayType%';"));
-        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'dbo.LocationZones') AND referenced_object_id = OBJECT_ID(N'dbo.Zones');"));
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.tables WHERE name = N'LocationZones';"));
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.tables WHERE name = N'UserScopes';"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'dbo.Locations') AND referenced_object_id = OBJECT_ID(N'dbo.Zones');"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'auth.Devices') AND referenced_object_id = OBJECT_ID(N'dbo.Locations');"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'auth.DevicePairings') AND referenced_object_id = OBJECT_ID(N'dbo.Locations');"));
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE object_id = OBJECT_ID(N'auth.Devices') AND name = N'ZoneId';"));
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE object_id = OBJECT_ID(N'auth.DevicePairings') AND name = N'ZoneId';"));
         Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles WHERE RoleName IN (N'SuperAdmin', N'Admin', N'Branch');"));
         Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles;"));
-
-        // Recreate pre-014 state: display-type columns, the composite FK and a removed role with an assignment.
-        // Each statement runs alone: a batch cannot use a column it adds.
-        foreach (var sql in new[]
-        {
-            "ALTER TABLE dbo.Zones ADD DisplayType NVARCHAR(100) NOT NULL CONSTRAINT DF_Zones_DisplayType_Test DEFAULT N'CUSTOMER-DISPLAY';",
-            "ALTER TABLE dbo.Zones ADD CONSTRAINT UQ_Zones_ZoneID_DisplayType UNIQUE (ZoneID, DisplayType);",
-            "ALTER TABLE dbo.LocationZones ADD DisplayType NVARCHAR(100) NOT NULL CONSTRAINT DF_LocationZones_DisplayType_Test DEFAULT N'CUSTOMER-DISPLAY';",
-            "ALTER TABLE dbo.LocationZones DROP CONSTRAINT FK_LocationZones_Zones;",
-            "ALTER TABLE dbo.LocationZones ADD CONSTRAINT FK_LocationZones_Zones FOREIGN KEY (ZoneId, DisplayType) REFERENCES dbo.Zones(ZoneID, DisplayType);",
-            "ALTER TABLE auth.Devices ADD DisplayType NVARCHAR(100) NULL;",
-            "ALTER TABLE auth.DevicePairings ADD DisplayType NVARCHAR(100) NULL;",
-            "INSERT INTO auth.Roles (RoleName, Description) VALUES (N'TreasuryAdmin', N'old');"
-        })
-        {
-            await ExecAsync(db, sql);
-        }
-        await ExecAsync(db, $@"
-INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{_operatorId}', RoleId FROM auth.Roles WHERE RoleName = N'TreasuryAdmin';");
-        // A live-style Branch login at location 1, with no other role.
-        var branchUserId = await SeedUserAsync("SPCE01IBD2", "Branch login", [], [], 1);
-        await ExecAsync(db, "IF NOT EXISTS (SELECT 1 FROM auth.Roles WHERE RoleName = N'Branch') INSERT INTO auth.Roles (RoleName, Description) VALUES (N'Branch', N'old');");
-        await ExecAsync(db, $@"
-INSERT INTO auth.UserRoles (LoginGUID, RoleId) SELECT '{branchUserId}', RoleId FROM auth.Roles WHERE RoleName = N'Branch';");
-
-        var migration = await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "014_drop_display_type_and_unused_roles.sql"));
-        await ExecBatchesAsync(db, migration);
-
-        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.columns WHERE name = N'DisplayType';"));
-        Assert.Equal(1, await CountAsync(@"
-SELECT COUNT(1) FROM sys.foreign_keys AS FK
-WHERE FK.parent_object_id = OBJECT_ID(N'dbo.LocationZones') AND FK.referenced_object_id = OBJECT_ID(N'dbo.Zones')
-  AND (SELECT COUNT(1) FROM sys.foreign_key_columns AS C WHERE C.constraint_object_id = FK.object_id) = 1;"));
-        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM auth.Roles WHERE RoleName = N'TreasuryAdmin';"));
-        Assert.Equal(3, await CountAsync("SELECT COUNT(1) FROM auth.Roles;"));
-
-        // The operator keeps the Admin role and the removed assignment is audited.
-        Assert.Equal(1, await CountAsync($@"
-SELECT COUNT(1) FROM auth.UserRoles AS UR JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
-WHERE UR.LoginGUID = '{_operatorId}' AND R.RoleName = N'Admin';"));
-        Assert.Equal(1, await CountAsync($@"
-SELECT COUNT(1) FROM audit.ChangeLog
-WHERE Action = N'USER_ROLE_REMOVED' AND EntityId = '{_operatorId}'
-  AND CorrelationId = N'014_drop_display_type_and_unused_roles'
-  AND JSON_VALUE(BeforeJson, '$.role') = N'TreasuryAdmin';"));
-
-        // The Branch login became an Individual scoped to its own branch, audited.
-        Assert.Equal(1, await CountAsync($@"
-SELECT COUNT(1) FROM auth.UserRoles AS UR JOIN auth.Roles AS R ON R.RoleId = UR.RoleId
-WHERE UR.LoginGUID = '{branchUserId}' AND R.RoleName = N'Individual';"));
-        Assert.Equal(1, await CountAsync($@"
-SELECT COUNT(1) FROM auth.UserScopes WHERE LoginGUID = '{branchUserId}' AND ScopeType = N'LOCATION' AND LocationId = 1;"));
-        Assert.Equal(1, await CountAsync($@"
-SELECT COUNT(1) FROM audit.ChangeLog
-WHERE Action = N'USER_ROLES_UPDATED' AND EntityId = '{branchUserId}'
-  AND CorrelationId = N'014_drop_display_type_and_unused_roles'
-  AND JSON_VALUE(AfterJson, '$.role') = N'Individual' AND JSON_VALUE(AfterJson, '$.locationId') = N'1';"));
 
         // Live rates now always use the full currency list: the procedure has a single symbol list.
         Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.sql_modules WHERE object_id = OBJECT_ID(N'dbo.GetLiveRatesByZoneid') AND definition LIKE N'%''NZD''%' AND definition NOT LIKE N'%CUSTOMER-DISPLAY%';"));
 
-        // Re-running changes nothing and writes no new user or role audit rows
-        var before = await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'014_drop_display_type_and_unused_roles';");
-        await ExecBatchesAsync(db, migration);
-        Assert.Equal(before, await CountAsync("SELECT COUNT(1) FROM audit.ChangeLog WHERE CorrelationId = N'014_drop_display_type_and_unused_roles';"));
+        // Re-running migration 023 is idempotent.
+        var migration023 = await File.ReadAllTextAsync(Path.Combine(FindMigrationsDir(), "023_normalize_location_zone.sql"));
+        await ExecBatchesAsync(db, migration023);
+        Assert.Equal(0, await CountAsync("SELECT COUNT(1) FROM sys.tables WHERE name IN (N'LocationZones', N'UserScopes', N'RoleScopes');"));
+        Assert.Equal(1, await CountAsync("SELECT COUNT(1) FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID(N'dbo.Locations') AND referenced_object_id = OBJECT_ID(N'dbo.Zones');"));
     }
 
     [Fact]
