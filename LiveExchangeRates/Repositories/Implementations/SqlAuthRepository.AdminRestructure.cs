@@ -918,7 +918,7 @@ SELECT R.RoleId, R.RoleName, ISNULL(R.Description, N''), R.Enabled, R.Revision,
        R.IsSystem
 FROM auth.Roles AS R
 {whereClause}
-ORDER BY R.IsSystem DESC, R.RoleName;";
+ORDER BY R.RoleId ASC;";
 
         var list = new List<CustomRoleCatalogItem>();
         await using var r = await cmd.ExecuteReaderAsync(cancellationToken);
