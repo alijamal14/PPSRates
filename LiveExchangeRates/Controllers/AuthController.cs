@@ -193,12 +193,15 @@ public sealed class AuthController : ControllerBase
 
         var totpEnrollmentRequired = !user.TotpEnabled &&
             (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Admin));
-        var devicePairingEnabled = await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
+        var primaryCompany = await TryGetPrimaryCompanyAsync(cancellationToken);
+        var devicePairingEnabled = primaryCompany?.AllowDevicePairing ?? await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
+        var companyInfo = primaryCompany is null ? null : new { name = primaryCompany.Name, logoUrl = primaryCompany.LogoUrl };
 
         return Ok(new
         {
             ok = true,
             devicePairingEnabled,
+            company = companyInfo,
             csrfToken,
             passwordChangeRequired = user.PasswordChangeRequired,
             totpEnabled = user.TotpEnabled,
@@ -263,11 +266,26 @@ public sealed class AuthController : ControllerBase
         return Ok(new { ok = true });
     }
 
+    private async Task<CompanySummary?> TryGetPrimaryCompanyAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var companies = await _authRepo.GetCompaniesAsync(cancellationToken);
+            return companies.FirstOrDefault();
+        }
+        catch (NotSupportedException)
+        {
+            return null;
+        }
+    }
+
     [HttpGet("me")]
     public async Task<IActionResult> GetMe(CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
-        var devicePairingEnabled = await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
+        var primaryCompany = await TryGetPrimaryCompanyAsync(cancellationToken);
+        var devicePairingEnabled = primaryCompany?.AllowDevicePairing ?? await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
+        var companyInfo = primaryCompany is null ? null : new { name = primaryCompany.Name, logoUrl = primaryCompany.LogoUrl };
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null)
         {
@@ -276,7 +294,8 @@ public sealed class AuthController : ControllerBase
                 ok = false,
                 error = "Not authenticated.",
                 authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
-                devicePairingEnabled
+                devicePairingEnabled,
+                company = companyInfo
             });
         }
 
@@ -288,6 +307,7 @@ public sealed class AuthController : ControllerBase
             ok = true,
             authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
             devicePairingEnabled,
+            company = companyInfo,
             csrfToken = principal.CsrfToken,
             passwordChangeRequired = !principal.IsDevice && principal.PasswordChangeRequired,
             totpEnabled = principal.TotpEnabled,
