@@ -64,6 +64,29 @@ public sealed class AccessController(
         return true;
     }
 
+    private bool TryRequireAuditRead(out PpsPrincipal actor, out IActionResult? denied)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var p = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (p is null)
+        {
+            actor = null!;
+            denied = Unauthorized(new { ok = false, error = "Authentication required." });
+            return false;
+        }
+
+        if (p.IsDevice || p.LoginGuid is null || (!p.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin) && !p.Has("audit.read")))
+        {
+            actor = null!;
+            denied = StatusCode(403, new { ok = false, error = "Forbidden." });
+            return false;
+        }
+
+        actor = p;
+        denied = null;
+        return true;
+    }
+
     private IActionResult? ReadOnlyPausedResult() =>
         _options.AdminAccessReadOnly
             ? StatusCode(StatusCodes.Status503ServiceUnavailable, new
@@ -95,36 +118,105 @@ public sealed class AccessController(
     }
 
     [HttpGet("events")]
-    public async Task<IActionResult> Events([FromQuery] string? entity, [FromQuery] string? search,
-        [FromQuery] int offset, [FromQuery] int size, [FromQuery] bool oldest, CancellationToken ct)
+    public async Task<IActionResult> Events(
+        [FromQuery] string? entity,
+        [FromQuery] string? action,
+        [FromQuery(Name = "actor")] string? actorFilter,
+        [FromQuery] string? scope,
+        [FromQuery] DateTime? fromUtc,
+        [FromQuery] DateTime? toUtc,
+        [FromQuery] string? search,
+        [FromQuery] int offset,
+        [FromQuery] int size,
+        [FromQuery] bool oldest,
+        CancellationToken ct)
     {
-        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Admin))
+        if (!TryRequireAuditRead(out var currentActor, out var denied))
             return denied!;
         if (offset < 0 || size is not (10 or 25 or 50 or 100)) return BadRequest();
+
+        var normalizedScope = (scope ?? "all").Trim().ToLowerInvariant();
+        if (normalizedScope is not ("all" or "mine" or "others"))
+            return BadRequest(new { ok = false, error = "Invalid scope. Use all, mine, or others." });
+
+        DateTime? normFrom = fromUtc.HasValue
+            ? (fromUtc.Value.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(fromUtc.Value, DateTimeKind.Utc) : fromUtc.Value.ToUniversalTime())
+            : null;
+        DateTime? normTo = toUtc.HasValue
+            ? (toUtc.Value.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(toUtc.Value, DateTimeKind.Utc) : toUtc.Value.ToUniversalTime())
+            : null;
+
+        var currentUserId = currentActor.LoginGuid!.Value;
         await using var c = await db.CreateOpenConnectionAsync(ct);
         var order = oldest ? "ASC" : "DESC";
-        await using var cmd = Query(c, null, $@"SELECT OccurredAtUtc,ActorUsername,Action,EntityType,EntityId,IpAddress,COUNT(*) OVER()
-FROM audit.ChangeLog WHERE (@Entity='' OR EntityType=@Entity)
-AND (@Search='' OR CHARINDEX(@Search,CONCAT(ActorUsername,' ',Action,' ',EntityType,':',EntityId))>0)
-ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY",
-            ("Entity", entity ?? ""), ("Search", search?.Trim() ?? ""), ("Skip", offset), ("Take", size));
+
+        const string baseWhere = @"
+WHERE (@Entity = N'' OR EntityType = @Entity)
+  AND (@Action = N'' OR Action = @Action)
+  AND (@Actor = N'' OR ActorUsername = @Actor)
+  AND (@FromUtc IS NULL OR OccurredAtUtc >= @FromUtc)
+  AND (@ToUtc IS NULL OR OccurredAtUtc <= @ToUtc)
+  AND (@Search = N'' OR CHARINDEX(@Search, CONCAT(ISNULL(ActorUsername, N''), N' ', Action, N' ', EntityType, N':', EntityId, N' ', ISNULL(IpAddress, N''))) > 0)";
+
+        var scopeClause = normalizedScope switch
+        {
+            "mine" => " AND ActorLoginGUID = @CurrentUser",
+            "others" => " AND (ActorLoginGUID IS NULL OR ActorLoginGUID <> @CurrentUser)",
+            _ => ""
+        };
+
+        await using var cmd = Query(c, null, $@"
+SELECT OccurredAtUtc, ActorLoginGUID, ActorUsername, Action, EntityType, EntityId, IpAddress, COUNT(*) OVER()
+FROM audit.ChangeLog
+{baseWhere}
+{scopeClause}
+ORDER BY AuditId {order} OFFSET @Skip ROWS FETCH NEXT @Take ROWS ONLY;
+
+SELECT
+    COUNT(*) AS AllCount,
+    SUM(CASE WHEN ActorLoginGUID = @CurrentUser THEN 1 ELSE 0 END) AS OwnCount,
+    SUM(CASE WHEN ActorLoginGUID IS NULL OR ActorLoginGUID <> @CurrentUser THEN 1 ELSE 0 END) AS OthersCount
+FROM audit.ChangeLog
+{baseWhere};",
+            ("Entity", entity?.Trim() ?? ""),
+            ("Action", action?.Trim() ?? ""),
+            ("Actor", actorFilter?.Trim() ?? ""),
+            ("FromUtc", (object?)normFrom ?? DBNull.Value),
+            ("ToUtc", (object?)normTo ?? DBNull.Value),
+            ("Search", search?.Trim() ?? ""),
+            ("CurrentUser", currentUserId),
+            ("Skip", offset),
+            ("Take", size));
+
         var entries = new List<object>();
         int total = 0;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            total = reader.GetInt32(6);
+            total = reader.GetInt32(7);
+            Guid? actorGuid = reader.IsDBNull(1) ? null : reader.GetGuid(1);
+            var isOwn = actorGuid.HasValue && actorGuid.Value == currentUserId;
             entries.Add(new
             {
                 occurredAtUtc = DateTime.SpecifyKind(reader.GetDateTime(0), DateTimeKind.Utc),
-                actorUsername = reader[1].ToString(),
-                action = reader.GetString(2),
-                entityType = reader.GetString(3),
-                entityId = reader.GetString(4),
-                ipAddress = reader[5].ToString()
+                actorUsername = reader.IsDBNull(2) ? null : reader.GetString(2),
+                action = reader.GetString(3),
+                entityType = reader.GetString(4),
+                entityId = reader.GetString(5),
+                ipAddress = reader.IsDBNull(6) ? null : reader.GetString(6),
+                isOwn
             });
         }
-        return Ok(new { total, entries });
+
+        int allCount = total, ownCount = 0, othersCount = 0;
+        if (await reader.NextResultAsync(ct) && await reader.ReadAsync(ct))
+        {
+            allCount = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+            ownCount = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+            othersCount = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
+        }
+
+        return Ok(new { total, allCount, ownCount, othersCount, scope = normalizedScope, entries });
     }
 
     /// <summary>Everything a user did, or that was done to them or their sessions (SuperAdmin only).</summary>
@@ -403,7 +495,7 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
     [HttpGet("security-overview")]
     public async Task<IActionResult> SecurityOverview(CancellationToken ct)
     {
-        if (!TryRequireHumanRoles(out _, out var denied, RoleNames.SuperAdmin, RoleNames.Admin))
+        if (!TryRequireAuditRead(out var currentActor, out var denied))
             return denied!;
 
         var limits = await auth.GetAllUserSessionLimitsAsync(ct);
@@ -442,9 +534,10 @@ SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND
             }
             var rolesArr = reader.IsDBNull(9) ? Array.Empty<string>() : reader.GetString(9).Split(',', StringSplitOptions.RemoveEmptyEntries);
             limits.TryGetValue(userId, out var lim);
+            var sessionId = reader.GetGuid(0);
             activeSessions.Add(new
             {
-                sessionId = reader.GetGuid(0),
+                sessionId,
                 userId,
                 username = reader[2].ToString(),
                 displayName = reader[3].ToString(),
@@ -456,7 +549,9 @@ SELECT COUNT(*) FROM audit.ChangeLog WHERE Action = 'SESSION_LIMIT_EXCEEDED' AND
                 lastSeenAtUtc = DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
                 roles = rolesArr,
                 maxSessions = (lim ?? UserSessionLimit.Default).MaxSessions,
-                sessionPolicy = (lim ?? UserSessionLimit.Default).Policy
+                sessionPolicy = (lim ?? UserSessionLimit.Default).Policy,
+                isCurrentUser = userId == currentActor.LoginGuid!.Value,
+                isCurrentSession = currentActor.SessionId.HasValue && sessionId == currentActor.SessionId.Value
             });
         }
         await reader.NextResultAsync(ct); int totalActiveUsers = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;

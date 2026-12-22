@@ -35,7 +35,8 @@ public static class PermissionCatalogue
         "display.draft",
         "display.publish",
         "display.restore",
-        "display.announcements"
+        "display.announcements",
+        "audit.read"
     ];
 
     public static readonly IReadOnlyList<PermissionKeyDefinition> Keys =
@@ -49,7 +50,8 @@ public static class PermissionCatalogue
         new("display.draft", "display", "Display Studio", "Edit drafts", "Prepare and preview layout drafts in Display Studio.", ["display.read"]),
         new("display.publish", "display", "Display Studio", "Publish layouts", "Publish full display configurations for an authorized scope.", ["display.read"]),
         new("display.restore", "display", "Display Studio", "Restore versions", "Restore a prior revision from history (requires Publish at target scope).", ["display.read", "display.publish"]),
-        new("display.announcements", "display", "Display Studio", "Edit announcements", "Update only the announcements list without changing layout settings.", ["display.read"])
+        new("display.announcements", "display", "Display Studio", "Edit announcements", "Update only the announcements list without changing layout settings.", ["display.read"]),
+        new("audit.read", "audit", "Activity log", "View activity log", "Inspect staff security overview, active sessions, and system activity history.", [])
     ];
 
     public static readonly IReadOnlyList<BuiltInRoleCatalogueDefinition> BuiltInRoles =
@@ -68,7 +70,8 @@ public static class PermissionCatalogue
                 new("display.draft", "global", "Global, all zones & branches"),
                 new("display.publish", "global", "Global, all zones & branches"),
                 new("display.restore", "global", "Global, all zones & branches"),
-                new("display.announcements", "global", "Global, all zones & branches")
+                new("display.announcements", "global", "Global, all zones & branches"),
+                new("audit.read", "global", "All activity & security overview")
             ]),
         new(
             RoleNames.Admin,
@@ -84,7 +87,8 @@ public static class PermissionCatalogue
                 new("display.draft", "none", "Not granted"),
                 new("display.publish", "none", "Not granted"),
                 new("display.restore", "none", "Not granted"),
-                new("display.announcements", "none", "Not granted")
+                new("display.announcements", "none", "Not granted"),
+                new("audit.read", "global", "All activity & security overview")
             ]),
         new(
             RoleNames.Branch,
@@ -100,7 +104,8 @@ public static class PermissionCatalogue
                 new("display.draft", "none", "Not granted"),
                 new("display.publish", "none", "Not granted"),
                 new("display.restore", "none", "Not granted"),
-                new("display.announcements", "none", "Not granted")
+                new("display.announcements", "none", "Not granted"),
+                new("audit.read", "none", "Not granted")
             ])
     ];
 
