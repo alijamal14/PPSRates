@@ -17,6 +17,8 @@ try {
     $healthJson = $healthRes.Content.ReadAsStringAsync().GetAwaiter().GetResult()
     Write-Output "HTTP $([int]$healthRes.StatusCode) -> $healthJson"
     if ([int]$healthRes.StatusCode -ne 200) { throw 'Origin health check did not return HTTP 200.' }
+    $healthError = ($healthJson | ConvertFrom-Json).lastError
+    if ($healthError) { Write-Warning "Health is OK but reports lastError: $healthError" }
 
     Write-Host "=== 2. Portal Pages ($PortalBase/rates*) ===" -ForegroundColor Cyan
     foreach ($path in @('/rates', '/rates/tv', '/rates/admin')) {

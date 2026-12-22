@@ -1,5 +1,5 @@
 param(
-    [string]$RemoteHost = 'intelserver-wan',
+    [string]$RemoteHost = 'Administrator@intelserver-wan',
     [string]$RemoteSitePath = 'C:\inetpub\wwwroot\LiveExchangeRates',
     [string]$AppPoolName = 'LiveExchangeRates',
     [switch]$SkipVerify
@@ -52,6 +52,18 @@ Import-Module WebAdministration
 `$dest = '$RemoteSitePath'
 `$zip  = 'C:\Users\Administrator\pps_deploy_sc.zip'
 `$pool = '$AppPoolName'
+
+# Keep the live binaries so a bad release can be rolled back. Runs before the pool stops.
+`$backup = Join-Path 'C:\Users\Administrator\api-backups' (Get-Date -Format 'yyyyMMdd-HHmmss')
+New-Item -ItemType Directory -Path `$backup -Force | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+`$archive = [IO.Compression.ZipFile]::OpenRead(`$zip)
+try { `$names = @(`$archive.Entries | ForEach-Object { `$_.FullName }) } finally { `$archive.Dispose() }
+foreach (`$name in `$names) {
+    `$live = Join-Path `$dest `$name
+    if (Test-Path `$live) { Copy-Item -Path `$live -Destination `$backup -Force }
+}
+Write-Output "Backup=`$backup"
 
 if ((Get-WebAppPoolState -Name `$pool).Value -ne 'Stopped') {
     Stop-WebAppPool -Name `$pool
