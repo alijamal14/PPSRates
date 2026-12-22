@@ -372,11 +372,11 @@ ORDER BY S.LastSeenAtUtc DESC;";
         CancellationToken cancellationToken = default)
     {
         var normalizedRoles = request.Roles.Select(r => r.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var normalizedScopes = request.Scopes
+        var normalizedScopes = (request.Scopes ?? [])
             .Select(s => new UserScopeEntry(s.ScopeType.Trim().ToUpperInvariant(), s.ZoneId, s.LocationId))
             .Distinct()
             .ToList();
-        var normalizedGrants = request.CustomGrants
+        var normalizedGrants = (request.CustomGrants ?? [])
             .Select(g => new UserCustomGrantInput(g.RoleId, g.Scope.Trim().ToUpperInvariant(), g.ScopeId, g.ExpectedRoleRevision?.Trim()))
             .GroupBy(g => (g.RoleId, g.Scope, g.ScopeId))
             .Select(grp => grp.First())

@@ -12,6 +12,7 @@ using LiveExchangeRates.Services.Auth;
 using LiveExchangeRates.Services.Implementations;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding.Validation;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -347,6 +348,38 @@ public sealed class AdminRestructureTests
         Assert.Contains("\"devicePairingEnabled\":false", System.Text.Json.JsonSerializer.Serialize(authed.Value));
     }
 
+    [Theory]
+    [InlineData(false, " Islamabad Blue Area ", "Islamabad Blue Area")]
+    [InlineData(true, "Karachi Clifton", "Karachi Clifton")]
+    [InlineData(false, null, null)]
+    [InlineData(true, "  ", null)]
+    public async Task GetMe_ReportsAssignedLocationName(bool isDevice, string? location, string? expected)
+    {
+        var displayOpts = Options.Create(new LiveDisplayOptions());
+        var authCtrl = new AuthController(
+            new FakeAdminAuthRepo(),
+            new TotpService(displayOpts),
+            MakeEpochTracker(),
+            new StubIpBanService(),
+            new StubTurnstileVerifier(),
+            displayOpts,
+            new StubEnv());
+        authCtrl.ControllerContext = new ControllerContext
+        {
+            HttpContext = WithPrincipal(new PpsPrincipal
+            {
+                IsDevice = isDevice,
+                AssignedLocationName = location,
+                HasGlobalScope = !isDevice
+            })
+        };
+
+        var result = Assert.IsType<OkObjectResult>(await authCtrl.GetMe(CancellationToken.None));
+        var principal = JsonSerializer.SerializeToElement(result.Value).GetProperty("principal");
+        Assert.Equal(expected, principal.GetProperty("assignedLocationName").GetString());
+        Assert.Equal(!isDevice, principal.GetProperty("hasGlobalScope").GetBoolean());
+    }
+
     private static DefaultHttpContext WithPrincipal(PpsPrincipal p)
     {
         var ctx = new DefaultHttpContext();
@@ -372,6 +405,62 @@ public sealed class AdminRestructureTests
             Task.FromResult<string?>("""{"BIDAED":3.67,"ASKAED":3.63,"BIDPKR":76.1,"ASKPKR":76.3,"TTRATE":286,"RateSettings":[]}""");
         public Task UpdateZoneSettingsJsonAsync(int zoneId, string zoneSettingsJson, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task AdminRequestDtos_AllowOmittedScopesAndOptionalFields_UnderMvcValidation()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddControllers();
+        using var sp = services.BuildServiceProvider();
+        var validator = sp.GetRequiredService<IObjectModelValidator>();
+        var jsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+        void AssertValid<T>(string json, out T model)
+        {
+            model = JsonSerializer.Deserialize<T>(json, jsonOpts)!;
+            Assert.NotNull(model);
+            var actionContext = new ActionContext(new DefaultHttpContext(), new Microsoft.AspNetCore.Routing.RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor());
+            validator.Validate(actionContext, null, string.Empty, model);
+            Assert.True(actionContext.ModelState.IsValid, string.Join("; ", actionContext.ModelState.Values.SelectMany(v => v.Errors).Select(e => e.ErrorMessage)));
+        }
+
+        AssertValid<CreateUserRequest>(
+            """{"username":"Admin","displayName":"Admin","password":"StrongPassword123","locationsId":null,"roles":["Admin"]}""",
+            out var createReq);
+        Assert.Null(createReq.Scopes);
+
+        AssertValid<UpdateUserAccessRequest>(
+            """{"roles":["Admin"],"locationsId":null,"customGrants":[]}""",
+            out var accessReq);
+        Assert.Null(accessReq.Scopes);
+
+        AssertValid<UpdateUserRolesScopesRequest>(
+            """{"locationsId":null,"status":1,"roles":["Admin"]}""",
+            out var legacyReq);
+        Assert.Null(legacyReq.Scopes);
+
+        AssertValid<AccessController.Reset>(
+            """{"newPassword":"StrongPassword123","currentPassword":"AdminPassword123","code":"","mustChangePassword":true}""",
+            out _);
+
+        AssertValid<AccessController.RoleEdit>(
+            """{"id":0,"name":"Viewer","description":"","enabled":true,"permissions":["pricing.read"]}""",
+            out _);
+
+        // Also verify AdminDirectoryController.CreateUser derives Scopes and succeeds when Scopes is null
+        var repo = new FakeAdminAuthRepo();
+        var ctx = new DefaultHttpContext();
+        AuthCookieHelper.SetPrincipal(ctx, MakePrincipal(RoleNames.SuperAdmin));
+        var dirCtrl = new AdminDirectoryController(repo, MakeEpochTracker(), Options.Create(new LiveDisplayOptions()))
+        {
+            ControllerContext = new ControllerContext { HttpContext = ctx }
+        };
+        var okRes = Assert.IsType<OkObjectResult>(await dirCtrl.CreateUser(createReq, CancellationToken.None));
+        Assert.Equal(200, okRes.StatusCode ?? 200);
+        Assert.NotNull(repo.LastCreatedUserRequest);
+        Assert.Equal(["ALL"], repo.LastCreatedUserRequest!.Scopes!.Select(s => s.ScopeType).ToArray());
     }
 
     private sealed class StubEnv : IHostEnvironment
@@ -467,7 +556,22 @@ public sealed class AdminRestructureTests
         public Task<(bool Ok, string? Error)> AssignLocationZoneAsync(int locationId, AssignLocationZoneRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<(bool Ok, string? Error)> RemoveLocationZoneAsync(int locationId, int zoneId, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<AdminUserSummary>> GetUsersAsync(CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<(bool Ok, string? Error, AdminUserSummary? User)> CreateUserAsync(CreateUserRequest request, string passwordHashV2, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public CreateUserRequest? LastCreatedUserRequest { get; private set; }
+        public Task<(bool Ok, string? Error, AdminUserSummary? User)> CreateUserAsync(CreateUserRequest request, string passwordHashV2, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default)
+        {
+            LastCreatedUserRequest = request;
+            var summary = new AdminUserSummary(
+                Guid.NewGuid(),
+                request.Username.Trim(),
+                string.IsNullOrWhiteSpace(request.DisplayName) ? request.Username.Trim() : request.DisplayName.Trim(),
+                request.LocationsId,
+                1,
+                true,
+                false,
+                request.Roles,
+                request.Scopes ?? []);
+            return Task.FromResult<(bool, string?, AdminUserSummary?)>((true, null, summary));
+        }
         public Task<(bool Ok, string? Error)> UpdateUserRolesAndScopesAsync(Guid loginGuid, UpdateUserRolesScopesRequest request, Guid? actorGuid, string? actorUsername, string? ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task WriteAuditAsync(Guid? actorGuid, string? actorUsername, string action, string entityType, string entityId, string? beforeJson, string? afterJson, string? ipAddress, string? correlationId = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();
     }

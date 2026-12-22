@@ -85,6 +85,7 @@ public sealed class PpsAuthMiddleware
                         DeviceName = device.Name,
                         DeviceLocationId = device.LocationId,
                         DeviceZoneId = device.ZoneId,
+                        AssignedLocationName = device.AssignedLocationName,
                         Roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Models.Auth.RoleNames.DisplayDevice },
                         HasGlobalScope = false,
                         AllowedZoneIds = new HashSet<int> { device.ZoneId },

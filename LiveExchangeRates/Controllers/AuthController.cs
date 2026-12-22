@@ -328,6 +328,9 @@ public sealed class AuthController : ControllerBase
                 deviceName = principal.DeviceName,
                 deviceLocationId = principal.DeviceLocationId,
                 deviceZoneId = principal.DeviceZoneId,
+                assignedLocationName = string.IsNullOrWhiteSpace(principal.AssignedLocationName)
+                    ? null
+                    : principal.AssignedLocationName.Trim(),
                 roles = principal.Roles.OrderBy(r => r).ToArray(),
                 grants = principal.Grants,
                 scopes = principal.Scopes,

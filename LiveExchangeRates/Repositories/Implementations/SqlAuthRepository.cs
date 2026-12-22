@@ -235,6 +235,7 @@ VALUES (@SessionId, @LoginGUID, @TokenHash, @CsrfToken, @SecurityStamp, @Expires
         int? locationsId;
         bool totpEnabled;
         bool passwordChangeRequired;
+        string? assignedLocationName;
 
         await using (var cmd = conn.CreateCommand())
         {
@@ -245,10 +246,12 @@ SELECT TOP 1 S.SessionId, S.LoginGUID, S.CsrfToken, S.ExpiresAtUtc, S.AbsoluteEx
                  WHEN ISNULL(U.CannotChangePassword, 0) = 0 AND ISNULL(U.PasswordNeverExpires, 0) = 0
                       AND ISNULL(C.PasswordMaxAgeDays, 0) > 0
                       AND DATEADD(day, C.PasswordMaxAgeDays, ISNULL(U.PasswordChangedAtUtc, SYSUTCDATETIME())) <= SYSUTCDATETIME() THEN 1
-                 ELSE 0 END AS bit) AS PasswordChangeRequired
+                 ELSE 0 END AS bit) AS PasswordChangeRequired,
+       L.Location AS AssignedLocationName
 FROM auth.Sessions AS S
 JOIN dbo.LoginUsers AS U ON S.LoginGUID = U.LoginGUID
 LEFT JOIN dbo.Companies AS C ON C.CompanyId = 1
+LEFT JOIN dbo.Locations AS L ON L.Id = U.LocationsId
 WHERE S.TokenHash = @TokenHash
   AND S.RevokedAtUtc IS NULL
   AND S.SecurityStamp = U.SecurityStamp
@@ -273,6 +276,7 @@ WHERE S.TokenHash = @TokenHash
             locationsId = r.IsDBNull(7) ? null : r.GetInt32(7);
             totpEnabled = r.GetBoolean(8);
             passwordChangeRequired = r.GetBoolean(9);
+            assignedLocationName = r.IsDBNull(10) ? null : r.GetString(10);
         }
 
         var nextSliding = slidingExpiresAtUtc <= absExpiresAtUtc ? slidingExpiresAtUtc : absExpiresAtUtc;
@@ -300,6 +304,7 @@ WHERE S.TokenHash = @TokenHash
             CsrfToken = csrfToken,
             TotpEnabled = totpEnabled,
             PasswordChangeRequired = passwordChangeRequired,
+            AssignedLocationName = assignedLocationName,
             Grants = grants,
             Roles = roles,
             Scopes = scopes,
@@ -966,7 +971,7 @@ WHERE PairingId = @PairingId;";
         await using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
-SELECT TOP 1 D.DeviceId, D.Name, D.LocationId, L.ZoneId, D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp
+SELECT TOP 1 D.DeviceId, D.Name, D.LocationId, L.ZoneId, D.Status, D.PairedAtUtc, D.LastSeenAtUtc, D.LastIp, L.Location
 FROM auth.Devices AS D
 JOIN dbo.Locations AS L ON D.LocationId = L.Id
 WHERE D.TokenHash = @TokenHash AND D.Status = 'ACTIVE';";
@@ -985,7 +990,10 @@ WHERE D.TokenHash = @TokenHash AND D.Status = 'ACTIVE';";
                 r.GetString(4),
                 DateTime.SpecifyKind(r.GetDateTime(5), DateTimeKind.Utc),
                 r.IsDBNull(6) ? null : DateTime.SpecifyKind(r.GetDateTime(6), DateTimeKind.Utc),
-                r.IsDBNull(7) ? null : r.GetString(7));
+                r.IsDBNull(7) ? null : r.GetString(7))
+            {
+                AssignedLocationName = r.IsDBNull(8) ? null : r.GetString(8)
+            };
         }
 
         // Throttle SQL LastSeenAtUtc updates to at most once every 30s
@@ -1551,7 +1559,8 @@ JOIN auth.Roles AS R ON UR.RoleId = R.RoleId;";
                 }
             }
 
-            var scopeError = await ValidateScopeTargetsAsync(conn, tx, request.Scopes, cancellationToken);
+            var scopes = request.Scopes ?? [];
+            var scopeError = await ValidateScopeTargetsAsync(conn, tx, scopes, cancellationToken);
             if (scopeError is not null)
             {
                 await tx.RollbackAsync(cancellationToken);
@@ -1573,8 +1582,8 @@ VALUES (@Guid, @U, @Name, @LocId, N'', @Hash, 1, SYSUTCDATETIME(), NEWID());";
                 await ins.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            await ReplaceUserRolesAndScopesAsync(conn, tx, newGuid, request.Roles, request.Scopes, actorGuid, cancellationToken);
-            await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "USER_CREATED", "USER", newGuid.ToString(), null, JsonSerializer.Serialize(new { username, displayName, request.LocationsId, request.Roles, request.Scopes }), ipAddress, null, cancellationToken);
+            await ReplaceUserRolesAndScopesAsync(conn, tx, newGuid, request.Roles, scopes, actorGuid, cancellationToken);
+            await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "USER_CREATED", "USER", newGuid.ToString(), null, JsonSerializer.Serialize(new { username, displayName, request.LocationsId, request.Roles, Scopes = scopes }), ipAddress, null, cancellationToken);
             await tx.CommitAsync(cancellationToken);
 
             var created = (await GetUsersAsync(cancellationToken)).FirstOrDefault(u => u.LoginGuid == newGuid);
@@ -1630,7 +1639,7 @@ UPDATE auth.RevocationEpoch SET Epoch = Epoch + 1, UpdatedAtUtc = SYSUTCDATETIME
                 }
             }
 
-            await ReplaceUserRolesAndScopesAsync(conn, tx, loginGuid, request.Roles, request.Scopes, actorGuid, cancellationToken);
+            await ReplaceUserRolesAndScopesAsync(conn, tx, loginGuid, request.Roles, request.Scopes ?? [], actorGuid, cancellationToken);
             await InsertAuditAsync(conn, tx, actorGuid, actorUsername, "USER_ROLES_UPDATED", "USER", loginGuid.ToString(), null, JsonSerializer.Serialize(request), ipAddress, null, cancellationToken);
             await tx.CommitAsync(cancellationToken);
             return (true, null);

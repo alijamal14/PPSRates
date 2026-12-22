@@ -63,6 +63,8 @@ public sealed class PpsPrincipal
     public bool TotpEnabled { get; init; }
     /// <summary>Must change password (flag set by an admin, or password expired) before using anything else.</summary>
     public bool PasswordChangeRequired { get; init; }
+    /// <summary>Display name of the assigned location, independent of authorization scope.</summary>
+    public string? AssignedLocationName { get; init; }
 
     public Guid? DeviceId { get; init; }
     public string? DeviceName { get; init; }
@@ -162,7 +164,10 @@ public sealed record DeviceAuthRecord(
     string Status,
     DateTime PairedAtUtc,
     DateTime? LastSeenAtUtc,
-    string? LastIp);
+    string? LastIp)
+{
+    public string? AssignedLocationName { get; init; }
+}
 
 public sealed record LoginRequest(string Username, string Password, string? TotpCode, string? TurnstileToken = null);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
@@ -237,17 +242,17 @@ public sealed record AdminUserSummary(
 
 public sealed record CreateUserRequest(
     string Username,
-    string DisplayName,
+    string? DisplayName,
     string Password,
     int? LocationsId,
     IReadOnlyList<string> Roles,
-    IReadOnlyList<UserScopeEntry> Scopes);
+    IReadOnlyList<UserScopeEntry>? Scopes = null);
 
 public sealed record UpdateUserRolesScopesRequest(
     int? LocationsId,
     int Status,
     IReadOnlyList<string> Roles,
-    IReadOnlyList<UserScopeEntry> Scopes);
+    IReadOnlyList<UserScopeEntry>? Scopes = null);
 
 public sealed record DisplaySettingsRecord(
     int SettingId,
@@ -319,8 +324,8 @@ public sealed record UserCustomGrantEntry(
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UserCustomGrantInput(
     int RoleId,
-    string Scope,
-    int ScopeId,
+    string Scope = "ALL",
+    int ScopeId = 0,
     string? ExpectedRoleRevision = null);
 
 public sealed record UserAccessSnapshot(
@@ -344,9 +349,9 @@ public sealed record UserAccessSnapshot(
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpdateUserAccessRequest(
     IReadOnlyList<string> Roles,
-    IReadOnlyList<UserScopeEntry> Scopes,
-    int? LocationsId,
-    IReadOnlyList<UserCustomGrantInput> CustomGrants);
+    IReadOnlyList<UserScopeEntry>? Scopes = null,
+    int? LocationsId = null,
+    IReadOnlyList<UserCustomGrantInput>? CustomGrants = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpdateUserStatusRequest(int Status);

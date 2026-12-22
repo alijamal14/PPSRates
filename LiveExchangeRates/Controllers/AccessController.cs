@@ -24,13 +24,13 @@ public sealed class AccessController(
     private readonly LiveDisplayOptions _options = options?.Value ?? new LiveDisplayOptions();
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    public record RoleEdit(int Id, string Name, string Description, bool Enabled, string[] Permissions);
+    public record RoleEdit(int Id, string Name, string? Description, bool Enabled, string[] Permissions);
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public record Assignment(Guid UserId, int RoleId, string Scope, int ScopeId, bool Remove);
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    public record Reset(string CurrentPassword, string Code, string NewPassword, bool MustChangePassword = true);
+    public record Reset(string CurrentPassword, string? Code, string NewPassword, bool MustChangePassword = true);
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public record AccountOptions(bool MustChangePassword, bool CannotChangePassword, bool PasswordNeverExpires);
@@ -312,19 +312,20 @@ AND S.AbsoluteExpiresAtUtc>SYSUTCDATETIME() ORDER BY S.LastSeenAtUtc DESC;
         if (preStatus != PreconditionStatus.Valid || token is null)
             return PreconditionErrorResult(preStatus, "PRECONDITION_REQUIRED", "Supply If-Match with the user's current access ETag.");
 
-        if (request is null || request.Roles is null || request.CustomGrants is null)
-            return BadRequest(new { ok = false, error = "Roles and CustomGrants are required." });
+        if (request is null || request.Roles is null)
+            return BadRequest(new { ok = false, error = "Roles are required." });
 
+        var grants = request.CustomGrants ?? [];
         if (request.Roles.Count == 0 || request.Roles.Any(r => !RoleNames.AllHumanRoles.Contains(r.Trim(), StringComparer.Ordinal)))
             return BadRequest(new { ok = false, error = "Choose at least one valid built-in role." });
 
-        if (request.CustomGrants.Any(g => g.RoleId <= 0))
+        if (grants.Any(g => g.RoleId <= 0))
             return BadRequest(new { ok = false, error = "Each custom grant must specify a valid role." });
 
         var derived = RoleScopeRules.Derive(request.Roles.Select(r => r.Trim()), request.LocationsId);
         if (derived is null)
             return BadRequest(new { ok = false, error = "Branch users need a branch." });
-        request = request with { Scopes = derived, CustomGrants = RoleScopeRules.GlobalGrants(request.CustomGrants) };
+        request = request with { Scopes = derived, CustomGrants = RoleScopeRules.GlobalGrants(grants) };
 
         var res = await auth.UpdateUserAccessAsync(
             id,

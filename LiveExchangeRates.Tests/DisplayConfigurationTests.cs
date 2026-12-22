@@ -39,6 +39,15 @@ public class DisplayConfigurationTests
     [InlineData("""{"attributeLabels":{"bid":""}}""")]
     [InlineData("""{"attributeLabels":{"bid":"12345678901234567890123456789"}}""")]
     [InlineData("""{"attributeLabels":{"unknown":"X"}}""")]
+    [InlineData("""{"rateAnimation":"invalid"}""")]
+    [InlineData("""{"rateAnimation":123}""")]
+    [InlineData("""{"rateHighlight":"neon"}""")]
+    [InlineData("""{"pageTransition":"spin"}""")]
+    [InlineData("""{"cardTransition":"bounce"}""")]
+    [InlineData("""{"animationSpeed":"turbo"}""")]
+    [InlineData("""{"tickerSpeed":20}""")]
+    [InlineData("""{"tickerSpeed":300}""")]
+    [InlineData("""{"tickerSpeed":"fast"}""")]
     public void RejectsMalformedPatches(string json) => Assert.NotNull(DisplayConfiguration.Validate(json,false));
 
     [Theory]
@@ -49,18 +58,51 @@ public class DisplayConfigurationTests
     [InlineData("""{"graphOptions":{"showBid":true,"showChange":false,"showFirst":true,"showLow":false,"showHigh":true,"showAsk":true}}""")]
     [InlineData("""{"globeOptions":{"showBid":true,"showAsk":true,"showTt":true,"showRateLabels":true}}""")]
     [InlineData("""{"attributeLabels":{"bid":"Buying","ask":"Selling","tt":"T.T. Rate","graphFirst":"Open PKR","graphLow":"Low","graphHigh":"High"}}""")]
+    [InlineData("""{"rateAnimation":"current","rateHighlight":"pill","pageTransition":"folio","cardTransition":"glide","animationSpeed":"normal"}""")]
+    [InlineData("""{"rateAnimation":"running","rateHighlight":"flash","pageTransition":"slide","cardTransition":"flip","animationSpeed":"snappy"}""")]
+    [InlineData("""{"rateAnimation":"rolling","rateHighlight":"sweep","pageTransition":"vertical","cardTransition":"zoom","animationSpeed":"smooth"}""")]
+    [InlineData("""{"rateAnimation":"slot","rateHighlight":"glow","pageTransition":"cascade","cardTransition":"blur"}""")]
+    [InlineData("""{"rateAnimation":"flip","rateHighlight":"row","pageTransition":"curtain","cardTransition":"fade"}""")]
+    [InlineData("""{"rateAnimation":"pop","rateHighlight":"underline","pageTransition":"zoom","cardTransition":"slide"}""")]
+    [InlineData("""{"rateAnimation":"ticker-slide","rateHighlight":"none","pageTransition":"fade","cardTransition":"none"}""")]
+    [InlineData("""{"rateAnimation":"decode","pageTransition":"none"}""")]
+    [InlineData("""{"rateAnimation":"blur"}""")]
+    [InlineData("""{"rateAnimation":"fade"}""")]
+    [InlineData("""{"rateAnimation":"none"}""")]
+    [InlineData("""{"tickerSpeed":40}""")]
+    [InlineData("""{"tickerSpeed":100}""")]
+    [InlineData("""{"tickerSpeed":250}""")]
     public void AcceptsFooterCreditSettings(string json) => Assert.Null(DisplayConfiguration.Validate(json, false));
+
+    [Fact]
+    public void MergesAnimationAndTransitionOverridesAcrossLayers()
+    {
+        var row = DisplayConfiguration.Resolve([
+            Layer("GLOBAL", 1, """{"rateAnimation":"current","rateHighlight":"pill","pageTransition":"folio","cardTransition":"glide","animationSpeed":"normal"}"""),
+            Layer("ZONE", 2, """{"rateAnimation":"rolling","pageTransition":"slide"}"""),
+            Layer("LOCATION", 3, """{"rateHighlight":"flash","animationSpeed":"snappy"}""")
+        ])!;
+        var obj = JsonNode.Parse(row.ConfigJson)!;
+        Assert.Equal("rolling", obj["rateAnimation"]!.GetValue<string>());
+        Assert.Equal("flash", obj["rateHighlight"]!.GetValue<string>());
+        Assert.Equal("slide", obj["pageTransition"]!.GetValue<string>());
+        Assert.Equal("glide", obj["cardTransition"]!.GetValue<string>());
+        Assert.Equal("snappy", obj["animationSpeed"]!.GetValue<string>());
+    }
 
     [Fact]
     public void MergesAttributeLabelsAndSurfaceOptionsAcrossLayers()
     {
         var row = DisplayConfiguration.Resolve([
-            Layer("GLOBAL", 1, """{"attributeLabels":{"bid":"Buying","ask":"Selling","tt":"TT Rate"},"tickerOptions":{"showBid":true,"showTt":true}}"""),
-            Layer("ZONE", 2, """{"attributeLabels":{"tt":"T.T."},"tickerOptions":{"showTt":false}}""")
+            Layer("GLOBAL", 1, """{"attributeLabels":{"bid":"Buying","ask":"Selling","tt":"TT Rate","openDay":"Open","graphLow":"Low","graphHigh":"High","dayRange":"Day Range"},"tickerOptions":{"showBid":true,"showTt":true}}"""),
+            Layer("ZONE", 2, """{"attributeLabels":{"tt":"T.T.","openDay":"Start"},"tickerOptions":{"showTt":false}}""")
         ])!;
         var obj = JsonNode.Parse(row.ConfigJson)!;
         Assert.Equal("Buying", obj["attributeLabels"]!["bid"]!.GetValue<string>());
         Assert.Equal("T.T.", obj["attributeLabels"]!["tt"]!.GetValue<string>());
+        Assert.Equal("Start", obj["attributeLabels"]!["openDay"]!.GetValue<string>());
+        Assert.Equal("Low", obj["attributeLabels"]!["graphLow"]!.GetValue<string>());
+        Assert.Equal("High", obj["attributeLabels"]!["graphHigh"]!.GetValue<string>());
         Assert.True(obj["tickerOptions"]!["showBid"]!.GetValue<bool>());
         Assert.False(obj["tickerOptions"]!["showTt"]!.GetValue<bool>());
     }

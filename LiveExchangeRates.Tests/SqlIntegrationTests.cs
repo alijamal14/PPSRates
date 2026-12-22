@@ -366,6 +366,40 @@ END");
     }
 
     [Fact]
+    public async Task SuperAdminAssignment_IsLoadedWithSession_WithoutNarrowingGlobalAccess()
+    {
+        async Task<PpsPrincipal> AuthenticateAsync()
+        {
+            var user = await _repo.GetUserByIdAsync(_superAdminId);
+            Assert.NotNull(user);
+            var tokenHash = PasswordHasher.HashOpaqueToken(Guid.NewGuid().ToString("N"));
+            var now = DateTime.UtcNow;
+            await _repo.CreateSessionAsync(_superAdminId, tokenHash, "csrf", user.SecurityStamp,
+                now.AddHours(1), now.AddHours(4), "127.0.0.1", "TestUA");
+            var result = await _repo.ValidateAndTouchSessionAsync(tokenHash, now.AddHours(1));
+            Assert.NotNull(result);
+            return result.Principal;
+        }
+
+        var before = await AuthenticateAsync();
+        Assert.Null(before.AssignedLocationName);
+
+        var snapshot = await _repo.GetUserAccessSnapshotAsync(_superAdminId);
+        Assert.NotNull(snapshot);
+        var updated = await _repo.UpdateUserAccessAsync(
+            _superAdminId,
+            new UpdateUserAccessRequest(snapshot.BuiltInRoles, snapshot.Scopes, LocationsId: 1),
+            snapshot.AccessEtag, _superAdminId, "SPCE_SUPER", "127.0.0.1");
+        Assert.Equal(200, updated.StatusCode);
+
+        var after = await AuthenticateAsync();
+        Assert.Equal("Islamabad Blue Area", after.AssignedLocationName);
+        Assert.True(after.HasGlobalScope);
+        Assert.Empty(after.AllowedLocationIds);
+        Assert.True(after.CanViewZone(2));
+    }
+
+    [Fact]
     public async Task BranchLinks_ChangeZoneMovesActiveAndRevokedTvs()
     {
         var created = await _repo.CreateLocationSafelyAsync(new UpsertLocationRequest(null, "Karachi Clifton", 1, 1), _superAdminId, "SPCE_SUPER", "127.0.0.1");
@@ -373,9 +407,13 @@ END");
         var branchId = created.Location!.Id;
 
         var pairing = await _repo.StartDevicePairingAsync("Counter TV", null, DateTime.UtcNow.AddMinutes(10));
-        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 1, "Counter TV", null), _superAdminId, "SPCE_SUPER", "tok", new byte[32], "127.0.0.1");
+        var tokenHash = new byte[32];
+        var approved = await _repo.ApprovePairingAsync(pairing.PairingId, new ApprovePairingRequest(branchId, 1, "Counter TV", null), _superAdminId, "SPCE_SUPER", "tok", tokenHash, "127.0.0.1");
         Assert.True(approved.Ok);
         var deviceId = approved.Device!.DeviceId;
+        var authenticated = await _repo.ValidateDeviceTokenAsync(tokenHash, "127.0.0.1");
+        Assert.NotNull(authenticated);
+        Assert.Equal("Karachi Clifton", authenticated.AssignedLocationName);
 
         // Pairing to a zone that is not the branch's zone is refused
         var pairing2 = await _repo.StartDevicePairingAsync("Wrong zone TV", null, DateTime.UtcNow.AddMinutes(10));

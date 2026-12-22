@@ -8,6 +8,7 @@ using LiveExchangeRates.Services.Auth;
 using LiveExchangeRates.Services.Implementations;
 using LiveExchangeRates.Services.Interfaces;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -57,7 +58,24 @@ builder.Services.AddRateLimiter(options =>
 });
 
 // Presentation layer (MVC Controllers + OpenAPI)
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .ConfigureApiBehaviorOptions(options =>
+    {
+        options.InvalidModelStateResponseFactory = context =>
+        {
+            var firstError = context.ModelState.Values
+                .SelectMany(v => v.Errors)
+                .Select(e => string.IsNullOrWhiteSpace(e.ErrorMessage) ? e.Exception?.Message : e.ErrorMessage)
+                .FirstOrDefault(m => !string.IsNullOrWhiteSpace(m))
+                ?? "The request payload is invalid.";
+            return new BadRequestObjectResult(new
+            {
+                ok = false,
+                code = "VALIDATION_ERROR",
+                error = firstError
+            });
+        };
+    });
 builder.Services.AddOpenApi();
 
 // Data layer (Repository Pattern)

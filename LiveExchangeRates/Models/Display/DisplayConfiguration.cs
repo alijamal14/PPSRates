@@ -79,12 +79,22 @@ public static class DisplayConfiguration
                 "updatedAt" => value is null || Text(value, 64),
                 "performanceProfile" => value?.ToString() is "auto" or "premium" or "balanced" or "eco",
                 "motionStyle" => value?.ToString() is "full" or "subtle" or "reduced",
+                "rateAnimation" => value?.ToString() is "current" or "running" or "rolling" or "slot" or "flip"
+                    or "pop" or "ticker-slide" or "decode" or "blur" or "fade" or "none",
+                "rateHighlight" => value?.ToString() is "pill" or "flash" or "sweep" or "glow" or "row"
+                    or "underline" or "none",
+                "pageTransition" => value?.ToString() is "folio" or "slide" or "vertical" or "fade" or "zoom"
+                    or "cascade" or "curtain" or "none",
+                "cardTransition" => value?.ToString() is "glide" or "slide" or "fade" or "zoom" or "flip"
+                    or "blur" or "none",
+                "animationSpeed" => value?.ToString() is "snappy" or "normal" or "smooth",
+                "tickerSpeed" => Integer(value, 40, 250),
                 "displayProfile" => value?.ToString() is "compact24" or "compact32" or "standard",
                 "sideVisualMode" => value?.ToString() is "graph" or "globe" or "both",
                 "theme" => value?.ToString() is "light" or "dark" or "dynamic" or "system",
                 "dynamicLightStart" or "dynamicLightEnd" => value is JsonValue hv && hv.TryGetValue<string>(out var hhmm)
                     && System.Text.RegularExpressions.Regex.IsMatch(hhmm, "^([01][0-9]|2[0-3]):[0-5][0-9]$"),
-                "tickerFooterText" => Text(value, 140),
+                "tickerFooterText" => Text(value, 240),
                 "ppsSupportPhones" => Text(value, 120),
                 "showFooterCredit" => Boolean(value),
                 "showPauseButton" or "showRefreshButton" or "showInstallButton" => Boolean(value),
@@ -95,8 +105,10 @@ public static class DisplayConfiguration
                     symbols.All(Symbol) && symbols.Select(s => s!.ToString()).Distinct().Count() == symbols.Count,
                 "announcements" => value is JsonArray slides && slides.Count <= 20 &&
                     slides.All(s => s is JsonObject && Text(s["title"], 80) && Text(s["id"], 32)
-                        && s["body"] is JsonValue body && body.TryGetValue<string>(out var content) && content.Length <= 240
+                        && s["body"] is JsonValue body && body.TryGetValue<string>(out var content) && content.Length <= 480
                         && Boolean(s["active"]) && (s["kicker"] is null || Text(s["kicker"], 48))
+                        && (s["align"] is null || s["align"]?.ToString() is "left" or "center" or "right")
+                        && (s["scale"] is null || s["scale"]?.ToString() is "sm" or "md" or "lg")
                         && s["icon"]?.ToString() is "clock" or "phone" or "whatsapp" or "id-card" or "calendar" or "shield" or "megaphone" or "sparkles")
                     && slides.Select(s => s!["id"]!.ToString()).Distinct().Count() == slides.Count,
                 "globeOptions" => value is JsonObject layers && layers.All(l =>
