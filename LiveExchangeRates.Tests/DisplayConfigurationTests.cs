@@ -45,6 +45,14 @@ public class DisplayConfigurationTests
     [InlineData("""{"pageTransition":"spin"}""")]
     [InlineData("""{"cardTransition":"bounce"}""")]
     [InlineData("""{"animationSpeed":"turbo"}""")]
+    [InlineData("""{"boardBackground":"glass"}""")]
+    [InlineData("""{"boardBackground":"fireworks"}""")]
+    [InlineData("""{"boardBackground":null}""")]
+    [InlineData("""{"boardBackground":7}""")]
+    [InlineData("""{"tableBackground":"none"}""")]
+    [InlineData("""{"tableBackground":["coins"]}""")]
+    [InlineData("""{"backgroundPalette":"rose"}""")]
+    [InlineData("""{"backgroundIntensity":"max"}""")]
     [InlineData("""{"tickerSpeed":20}""")]
     [InlineData("""{"tickerSpeed":300}""")]
     [InlineData("""{"tickerSpeed":"fast"}""")]
@@ -73,6 +81,48 @@ public class DisplayConfigurationTests
     [InlineData("""{"tickerSpeed":100}""")]
     [InlineData("""{"tickerSpeed":250}""")]
     public void AcceptsFooterCreditSettings(string json) => Assert.Null(DisplayConfiguration.Validate(json, false));
+
+    [Theory]
+    [InlineData("aurora")]
+    [InlineData("notes-fall")]
+    [InlineData("notes-fly")]
+    [InlineData("symbols")]
+    [InlineData("coins")]
+    [InlineData("gold-dust")]
+    [InlineData("marble")]
+    [InlineData("silk")]
+    [InlineData("lattice")]
+    [InlineData("waves")]
+    [InlineData("orbs")]
+    [InlineData("rays")]
+    [InlineData("stars")]
+    [InlineData("contours")]
+    public void AcceptsEveryBackgroundStyleOnBothSurfaces(string style) => Assert.Null(
+        DisplayConfiguration.Validate($$"""{"boardBackground":"{{style}}","tableBackground":"{{style}}"}""", false));
+
+    [Theory]
+    [InlineData("""{"boardBackground":"none","tableBackground":"glass"}""")]
+    [InlineData("""{"backgroundPalette":"emerald","backgroundIntensity":"soft"}""")]
+    [InlineData("""{"backgroundPalette":"ocean","backgroundIntensity":"medium"}""")]
+    [InlineData("""{"backgroundPalette":"gold","backgroundIntensity":"vivid"}""")]
+    [InlineData("""{"backgroundPalette":"violet"}""")]
+    [InlineData("""{"backgroundPalette":"graphite"}""")]
+    public void AcceptsBackgroundSettings(string json) => Assert.Null(DisplayConfiguration.Validate(json, false));
+
+    [Fact]
+    public void MergesBackgroundOverridesAcrossLayers()
+    {
+        var row = DisplayConfiguration.Resolve([
+            Layer("GLOBAL", 1, """{"boardBackground":"aurora","tableBackground":"glass","backgroundPalette":"emerald","backgroundIntensity":"medium"}"""),
+            Layer("ZONE", 2, """{"boardBackground":"notes-fly","backgroundPalette":"gold"}"""),
+            Layer("LOCATION", 3, """{"tableBackground":"coins"}""")
+        ])!;
+        var obj = JsonNode.Parse(row.ConfigJson)!;
+        Assert.Equal("notes-fly", obj["boardBackground"]!.GetValue<string>());
+        Assert.Equal("coins", obj["tableBackground"]!.GetValue<string>());
+        Assert.Equal("gold", obj["backgroundPalette"]!.GetValue<string>());
+        Assert.Equal("medium", obj["backgroundIntensity"]!.GetValue<string>());
+    }
 
     [Fact]
     public void MergesAnimationAndTransitionOverridesAcrossLayers()
