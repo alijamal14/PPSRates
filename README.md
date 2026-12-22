@@ -60,11 +60,11 @@ dotnet test LiveExchangeRates.Tests\LiveExchangeRates.Tests.csproj   # Unit, RBA
 .\scripts\verify-prod.ps1                                            # Read-only health, /rates portal, auth/me, permissions, security-overview, display-settings & zone checks
 ```
 
-Deploy the API before the `pakistancurrency` portal when the portal needs a new API field.
+Deploy the API before the `pakistancurrency` portal when the portal needs a new API field. New Display Studio choices need a rule in `LiveExchangeRates/Models/Display/DisplayConfiguration.cs`; unknown fields or values reject the whole save. Background styles there (`BackgroundStyles`) must match `BACKDROP_STYLES` in the portal's `src/lib/live-display-config.ts`.
 
 **Rollback:** each deploy first copies the live binaries to `C:\Users\Administrator\api-backups\<timestamp>` on the server and prints the path. To roll back, stop the `LiveExchangeRates` app pool, copy that folder's files over `C:\inetpub\wwwroot\LiveExchangeRates`, start the pool and run `verify-prod.ps1`. This does not undo SQL migrations.
 
-**Health warnings:** `/health` can report `healthy` while `lastError` is set. The zone feeds use `GetLiveRatesByZoneid`; the unzoned `/display` feed uses `GetLiveRates` and returns `503` if that procedure is missing. `verify-prod.ps1` prints a warning in that case.
+**Health warnings:** `/health` can report `healthy` while `lastError` is set. The zone feeds use `GetLiveRatesByZoneid`; the unzoned `/display` feed uses `GetLiveRates` and returns `503` if that procedure is missing or renamed. Paired TVs keep working. `verify-prod.ps1` prints a warning in that case.
 
 ### Rollout Cutover & Safety Flags
 - `LiveDisplay:RequireAuth` starts `false` in `appsettings.Production.json` with automatic fallback deadline `RequireAuthEnforceAfterUtc = 2027-01-15T00:00:00Z`. Once all branch TVs have paired on `https://pakistancurrency.com/rates/tv`, set `"RequireAuth": true` under `LiveDisplay` in `C:\inetpub\wwwroot\LiveExchangeRates\appsettings.Production.json`.
