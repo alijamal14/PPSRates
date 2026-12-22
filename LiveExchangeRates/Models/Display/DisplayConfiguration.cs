@@ -84,7 +84,7 @@ public static class DisplayConfiguration
             var valid = key switch {
                 "defaultZoneId" => value is null || Integer(value, 1, int.MaxValue),
                 "updatedAt" => value is null || Text(value, 64),
-                "performanceProfile" => value?.ToString() is "auto" or "premium" or "balanced" or "eco",
+                "performanceProfile" => value?.ToString() is "auto" or "premium" or "balanced" or "video" or "eco",
                 "motionStyle" => value?.ToString() is "full" or "subtle" or "reduced",
                 "rateAnimation" => value?.ToString() is "current" or "running" or "rolling" or "slot" or "flip"
                     or "pop" or "ticker-slide" or "decode" or "blur" or "fade" or "none",

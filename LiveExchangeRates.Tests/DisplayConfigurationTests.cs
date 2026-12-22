@@ -26,6 +26,7 @@ public class DisplayConfigurationTests
     [Theory]
     [InlineData("""{"pollIntervalSeconds":0}""")]
     [InlineData("""{"performanceProfile":"invalid"}""")]
+    [InlineData("""{"performanceProfile":"Video"}""")]
     [InlineData("""{"symbolOrder":["EUR","EUR"]}""")]
     [InlineData("""{"globeOptions":{"showTimes":1}}""")]
     [InlineData("""{"showTicker":"yes"}""")]
@@ -108,6 +109,15 @@ public class DisplayConfigurationTests
     [InlineData("""{"backgroundPalette":"violet"}""")]
     [InlineData("""{"backgroundPalette":"graphite"}""")]
     public void AcceptsBackgroundSettings(string json) => Assert.Null(DisplayConfiguration.Validate(json, false));
+
+    [Theory]
+    [InlineData("auto")]
+    [InlineData("premium")]
+    [InlineData("balanced")]
+    [InlineData("video")]
+    [InlineData("eco")]
+    public void AcceptsEveryPerformanceLevel(string level) => Assert.Null(
+        DisplayConfiguration.Validate($$"""{"performanceProfile":"{{level}}"}""", false));
 
     [Fact]
     public void MergesBackgroundOverridesAcrossLayers()
