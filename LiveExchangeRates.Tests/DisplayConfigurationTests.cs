@@ -119,6 +119,16 @@ public class DisplayConfigurationTests
     public void AcceptsEveryPerformanceLevel(string level) => Assert.Null(
         DisplayConfiguration.Validate($$"""{"performanceProfile":"{{level}}"}""", false));
 
+    [Theory]
+    [InlineData("showZoneName")]
+    [InlineData("showLocationName")]
+    public void AcceptsHeaderNameSwitches(string key)
+    {
+        Assert.Null(DisplayConfiguration.Validate($$"""{"{{key}}":false}""", false));
+        Assert.Equal($"Invalid display setting: {key}.",
+            DisplayConfiguration.Validate($$"""{"{{key}}":"yes"}""", false));
+    }
+
     [Fact]
     public void MergesBackgroundOverridesAcrossLayers()
     {
