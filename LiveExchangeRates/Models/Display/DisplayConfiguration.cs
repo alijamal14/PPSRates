@@ -52,6 +52,13 @@ public static class DisplayConfiguration
         "enableStallShieldSunday","autoRefreshOnRelease","showVersionBadge"
     ];
 
+    // Animated background styles shared by the whole board and the rates table.
+    // Keep in step with BACKDROP_STYLES in pakistancurrency/src/lib/live-display-config.ts.
+    private static readonly HashSet<string> BackgroundStyles = [
+        "aurora", "notes-fall", "notes-fly", "symbols", "coins", "gold-dust", "marble",
+        "silk", "lattice", "waves", "orbs", "rays", "stars", "contours"
+    ];
+
     private static readonly string[] CoreGlobeLayers = [
         "showBoxes", "showRates", "showTimes", "showMaps", "showFlags", "showLines", "showSunlight"
     ];
@@ -88,6 +95,10 @@ public static class DisplayConfiguration
                 "cardTransition" => value?.ToString() is "glide" or "slide" or "fade" or "zoom" or "flip"
                     or "blur" or "none",
                 "animationSpeed" => value?.ToString() is "snappy" or "normal" or "smooth",
+                "boardBackground" => value is not null && (value.ToString() is "none" || BackgroundStyles.Contains(value.ToString())),
+                "tableBackground" => value is not null && (value.ToString() is "glass" || BackgroundStyles.Contains(value.ToString())),
+                "backgroundPalette" => value?.ToString() is "emerald" or "ocean" or "gold" or "violet" or "graphite",
+                "backgroundIntensity" => value?.ToString() is "soft" or "medium" or "vivid",
                 "tickerSpeed" => Integer(value, 40, 250),
                 "displayProfile" => value?.ToString() is "compact24" or "compact32" or "standard",
                 "sideVisualMode" => value?.ToString() is "graph" or "globe" or "both",
