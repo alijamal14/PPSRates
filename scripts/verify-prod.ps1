@@ -29,6 +29,11 @@ try {
         Write-Output "$path -> HTTP $([int]$res.StatusCode) | noindex=$hasNoIndex | hasR2Url=$hasR2"
         if ([int]$res.StatusCode -ne 200 -or $hasR2) { throw "Page check failed for $path" }
     }
+    foreach ($retired in @('/live-display', '/display')) {
+        $retRes = $client.GetAsync("$PortalBase$retired").GetAwaiter().GetResult()
+        Write-Output "$retired (retired) -> HTTP $([int]$retRes.StatusCode)"
+        if ([int]$retRes.StatusCode -ne 410) { throw "Expected HTTP 410 for retired route $retired" }
+    }
 
     Write-Host "=== 3. Same-Origin Auth & Settings Proxy ($PortalBase/rates/api/*) ===" -ForegroundColor Cyan
     $meRes = $client.GetAsync("$PortalBase/rates/api/auth/me").GetAwaiter().GetResult()

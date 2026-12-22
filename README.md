@@ -64,7 +64,7 @@ Deploy the API before the `pakistancurrency` portal when the portal needs a new 
 
 **Rollback:** each deploy first copies the live binaries to `C:\Users\Administrator\api-backups\<timestamp>` on the server and prints the path. To roll back, stop the `LiveExchangeRates` app pool, copy that folder's files over `C:\inetpub\wwwroot\LiveExchangeRates`, start the pool and run `verify-prod.ps1`. This does not undo SQL migrations.
 
-**Health warnings:** `/health` can report `healthy` while `lastError` is set. The zone feeds use `GetLiveRatesByZoneid`; the unzoned `/display` feed uses `GetLiveRates` and returns `503` if that procedure is missing or renamed. Paired TVs keep working. `verify-prod.ps1` prints a warning in that case.
+**Health warnings:** `/health` can report `healthy` while `lastError` is set. The zone feeds use `GetLiveRatesByZoneid`; the unzoned `/display` feed uses `GetLiveRates` and returns `503` if that procedure is missing or renamed. Paired TVs (`/rates/tv`) keep working. Legacy `/live-display`, `/display`, `/CRM/tv-display`, and `/CRM/live-display` routes on `pakistancurrency.com` are retired (`410 Gone`). `verify-prod.ps1` prints a warning on `lastError` and asserts `410` on retired display URLs.
 
 ### Rollout Cutover & Safety Flags
 - `LiveDisplay:RequireAuth` starts `false` in `appsettings.Production.json` with automatic fallback deadline `RequireAuthEnforceAfterUtc = 2027-01-15T00:00:00Z`. Once all branch TVs have paired on `https://pakistancurrency.com/rates/tv`, set `"RequireAuth": true` under `LiveDisplay` in `C:\inetpub\wwwroot\LiveExchangeRates\appsettings.Production.json`.
