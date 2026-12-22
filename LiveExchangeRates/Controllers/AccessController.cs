@@ -131,11 +131,17 @@ public sealed class AccessController(
         [FromQuery] bool oldest,
         CancellationToken ct)
     {
-        if (!TryRequireAuditRead(out var currentActor, out var denied))
-            return denied!;
+        Response.Headers.CacheControl = "private, no-store";
+        var currentActor = AuthCookieHelper.GetPrincipal(HttpContext);
+        if (currentActor is null)
+            return Unauthorized(new { ok = false, error = "Authentication required." });
+        if (currentActor.IsDevice || currentActor.LoginGuid is null)
+            return StatusCode(403, new { ok = false, error = "Forbidden." });
+
         if (offset < 0 || size is not (10 or 25 or 50 or 100)) return BadRequest();
 
-        var normalizedScope = (scope ?? "all").Trim().ToLowerInvariant();
+        var canViewAll = currentActor.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin) || currentActor.Has("audit.read");
+        var normalizedScope = canViewAll ? (scope ?? "all").Trim().ToLowerInvariant() : "mine";
         if (normalizedScope is not ("all" or "mine" or "others"))
             return BadRequest(new { ok = false, error = "Invalid scope. Use all, mine, or others." });
 
@@ -146,17 +152,18 @@ public sealed class AccessController(
             ? (toUtc.Value.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(toUtc.Value, DateTimeKind.Utc) : toUtc.Value.ToUniversalTime())
             : null;
 
-        var currentUserId = currentActor.LoginGuid!.Value;
+        var currentUserId = currentActor.LoginGuid.Value;
         await using var c = await db.CreateOpenConnectionAsync(ct);
         var order = oldest ? "ASC" : "DESC";
 
-        const string baseWhere = @"
+        var ownRestriction = canViewAll ? "" : " AND ActorLoginGUID = @CurrentUser";
+        var baseWhere = $@"
 WHERE (@Entity = N'' OR EntityType = @Entity)
   AND (@Action = N'' OR Action = @Action)
   AND (@Actor = N'' OR ActorUsername = @Actor)
   AND (@FromUtc IS NULL OR OccurredAtUtc >= @FromUtc)
   AND (@ToUtc IS NULL OR OccurredAtUtc <= @ToUtc)
-  AND (@Search = N'' OR CHARINDEX(@Search, CONCAT(ISNULL(ActorUsername, N''), N' ', Action, N' ', EntityType, N':', EntityId, N' ', ISNULL(IpAddress, N''))) > 0)";
+  AND (@Search = N'' OR CHARINDEX(@Search, CONCAT(ISNULL(ActorUsername, N''), N' ', Action, N' ', EntityType, N':', EntityId, N' ', ISNULL(IpAddress, N''))) > 0){ownRestriction}";
 
         var scopeClause = normalizedScope switch
         {
@@ -180,7 +187,7 @@ FROM audit.ChangeLog
 {baseWhere};",
             ("Entity", entity?.Trim() ?? ""),
             ("Action", action?.Trim() ?? ""),
-            ("Actor", actorFilter?.Trim() ?? ""),
+            ("Actor", canViewAll ? (actorFilter?.Trim() ?? "") : ""),
             ("FromUtc", (object?)normFrom ?? DBNull.Value),
             ("ToUtc", (object?)normTo ?? DBNull.Value),
             ("Search", search?.Trim() ?? ""),
@@ -216,7 +223,7 @@ FROM audit.ChangeLog
             othersCount = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
         }
 
-        return Ok(new { total, allCount, ownCount, othersCount, scope = normalizedScope, entries });
+        return Ok(new { total, allCount, ownCount, othersCount, scope = normalizedScope, ownOnly = !canViewAll, entries });
     }
 
     /// <summary>Everything a user did, or that was done to them or their sessions (SuperAdmin only).</summary>
