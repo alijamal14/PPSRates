@@ -79,7 +79,7 @@ public sealed class DisplaySettingsController : ControllerBase
             return Unauthorized(new { ok = false, error = "Authentication required." });
         }
 
-        if (!principal.Has("display.read") && !principal.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin))
+        if (!principal.Has("display.read") && !principal.IsInRole(RoleNames.SuperAdmin))
         {
             return StatusCode(403);
         }

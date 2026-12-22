@@ -48,9 +48,35 @@ public sealed class AuthAndRbacTests
         Assert.True(admin.CanManageZonePricing(99));
         Assert.False(admin.CanManageDeviceLocation(2,3));
         Assert.False(admin.CanEditDisplaySettings("ZONE",3));
+        Assert.False(PermissionCatalogue.CanReadDisplayScope(admin, "GLOBAL", 0));
+        Assert.False(PermissionCatalogue.CanReadDisplayScope(admin, "ZONE", 3));
+        Assert.False(PermissionCatalogue.CanReadDisplayScope(admin, "LOCATION", 2));
+
+        var adminRoleDef = Assert.Single(PermissionCatalogue.BuiltInRoles, r => r.Role == RoleNames.Admin);
+        Assert.Equal("none", Assert.Single(adminRoleDef.Permissions, p => p.Key == "display.read").Mode);
 
         var super = new PpsPrincipal { Roles = new HashSet<string>{RoleNames.SuperAdmin} };
         Assert.True(super.CanManageDeviceLocation(2,3));
+        Assert.True(PermissionCatalogue.CanReadDisplayScope(super, "GLOBAL", 0));
+        Assert.True(PermissionCatalogue.CanReadDisplayScope(super, "ZONE", 3));
+    }
+
+    [Fact]
+    public async Task DisplaySettings_AdminWithoutExplicitGrant_Receives403OnStudioEndpoints()
+    {
+        var repo = new StubConflictAuthRepo();
+        var controller = new DisplaySettingsController(repo, new LiveDisplayStreamHub(Options.Create(new LiveDisplayOptions())))
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        AuthCookieHelper.SetPrincipal(controller.HttpContext, new PpsPrincipal
+        {
+            Roles = new HashSet<string> { RoleNames.Admin }
+        });
+
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(await controller.GetAll(default)).StatusCode);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(await controller.History("GLOBAL", 0, default)).StatusCode);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(await controller.History("ZONE", 2, default)).StatusCode);
     }
 
     private const string SampleRatesJson =

@@ -72,7 +72,7 @@ public static class PermissionCatalogue
             ]),
         new(
             RoleNames.Admin,
-            "Changes rates and margins for all zones and views the activity log. Cannot pair TVs, publish Display Studio changes, or open Administration pages.",
+            "Changes rates and margins for all zones and views the activity log. Cannot pair TVs, access Display Studio, or open Administration pages.",
             ["Activity log", "My security"],
             [
                 new("pricing.read", "global", "All zones"),
@@ -80,7 +80,7 @@ public static class PermissionCatalogue
                 new("devices.read", "none", "Not granted"),
                 new("devices.pair", "none", "Not granted"),
                 new("devices.revoke", "none", "Not granted"),
-                new("display.read", "global", "Read-only across scopes"),
+                new("display.read", "none", "Not granted"),
                 new("display.draft", "none", "Not granted"),
                 new("display.publish", "none", "Not granted"),
                 new("display.restore", "none", "Not granted"),
@@ -124,7 +124,7 @@ public static class PermissionCatalogue
 
         var normalized = scopeType.Trim().ToUpperInvariant();
         var hasAnyDisplayRead = p.Has("display.read")
-            || p.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin);
+            || p.IsInRole(RoleNames.SuperAdmin);
         if (!hasAnyDisplayRead)
         {
             return false;
@@ -135,7 +135,7 @@ public static class PermissionCatalogue
             return true; // GLOBAL:0 is the base inheritance layer for all authorized display readers
         }
 
-        if (p.IsInRole(RoleNames.SuperAdmin, RoleNames.Admin) || p.HasGlobalScope)
+        if (p.IsInRole(RoleNames.SuperAdmin) || p.HasGlobalScope)
         {
             return true;
         }
