@@ -20,8 +20,8 @@ try {
     $healthError = ($healthJson | ConvertFrom-Json).lastError
     if ($healthError) { Write-Warning "Health is OK but reports lastError: $healthError" }
 
-    Write-Host "=== 2. Portal Pages ($PortalBase/PPS/EZForex/rates*) ===" -ForegroundColor Cyan
-    foreach ($path in @('/PPS/EZForex/rates', '/PPS/EZForex/rates/tv', '/PPS/EZForex/rates/admin')) {
+    Write-Host "=== 2. Portal Pages ($PortalBase/PPS/eZForex/rates*) ===" -ForegroundColor Cyan
+    foreach ($path in @('/PPS/eZForex/rates', '/PPS/eZForex/rates/tv', '/PPS/eZForex/rates/admin')) {
         $res = $client.GetAsync("$PortalBase$path").GetAwaiter().GetResult()
         $html = $res.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         $hasNoIndex = $html -match 'noindex'
@@ -33,8 +33,8 @@ try {
         $legRes = $client.GetAsync("$PortalBase$legacy").GetAwaiter().GetResult()
         $loc = $legRes.Headers.Location
         Write-Output "$legacy (redirect) -> HTTP $([int]$legRes.StatusCode) | Location=$loc"
-        if ([int]$legRes.StatusCode -ne 301 -or "$loc" -ne "/PPS/EZForex$legacy") {
-            throw "Expected HTTP 301 -> /PPS/EZForex$legacy for $legacy (got $([int]$legRes.StatusCode) -> $loc)"
+        if ([int]$legRes.StatusCode -ne 301 -or "$loc" -ne "/PPS/eZForex$legacy") {
+            throw "Expected HTTP 301 -> /PPS/eZForex$legacy for $legacy (got $([int]$legRes.StatusCode) -> $loc)"
         }
     }
     foreach ($retired in @('/live-display', '/display')) {
@@ -43,41 +43,41 @@ try {
         if ([int]$retRes.StatusCode -ne 410) { throw "Expected HTTP 410 for retired route $retired" }
     }
 
-    Write-Host "=== 3. Same-Origin Auth & Settings Proxy ($PortalBase/PPS/EZForex/rates/api/*) ===" -ForegroundColor Cyan
-    $meRes = $client.GetAsync("$PortalBase/PPS/EZForex/rates/api/auth/me").GetAwaiter().GetResult()
-    Write-Output "/PPS/EZForex/rates/api/auth/me -> HTTP $([int]$meRes.StatusCode) | CacheControl=$($meRes.Headers.CacheControl)"
-    if ([int]$meRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for unauthenticated /PPS/EZForex/rates/api/auth/me.' }
+    Write-Host "=== 3. Same-Origin Auth & Settings Proxy ($PortalBase/PPS/eZForex/rates/api/*) ===" -ForegroundColor Cyan
+    $meRes = $client.GetAsync("$PortalBase/PPS/eZForex/rates/api/auth/me").GetAwaiter().GetResult()
+    Write-Output "/PPS/eZForex/rates/api/auth/me -> HTTP $([int]$meRes.StatusCode) | CacheControl=$($meRes.Headers.CacheControl)"
+    if ([int]$meRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for unauthenticated /PPS/eZForex/rates/api/auth/me.' }
 
     $legacyMeRes = $client.GetAsync("$PortalBase/rates/api/auth/me").GetAwaiter().GetResult()
     Write-Output "/rates/api/auth/me (legacy proxy) -> HTTP $([int]$legacyMeRes.StatusCode)"
     if ([int]$legacyMeRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for legacy /rates/api/auth/me proxy.' }
 
-    $cookieReq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, "$PortalBase/PPS/EZForex/rates/api/auth/me")
+    $cookieReq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, "$PortalBase/PPS/eZForex/rates/api/auth/me")
     $cookieReq.Headers.Add('Cookie', 'pps_session=verify-prod-invalid-session-token')
     $cookieMeRes = $client.SendAsync($cookieReq).GetAwaiter().GetResult()
-    Write-Output "/PPS/EZForex/rates/api/auth/me (with cookie) -> HTTP $([int]$cookieMeRes.StatusCode)"
-    if ([int]$cookieMeRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for invalid session cookie on /PPS/EZForex/rates/api/auth/me (502 indicates missing auth SQL migration).' }
+    Write-Output "/PPS/eZForex/rates/api/auth/me (with cookie) -> HTTP $([int]$cookieMeRes.StatusCode)"
+    if ([int]$cookieMeRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for invalid session cookie on /PPS/eZForex/rates/api/auth/me (502 indicates missing auth SQL migration).' }
 
     $me = $meRes.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
     if ($me.authRequired -isnot [bool]) { throw 'Missing authentication policy in /auth/me.' }
-    $dsRes = $client.GetAsync("$PortalBase/PPS/EZForex/rates/api/display-settings").GetAwaiter().GetResult()
-    Write-Output "/PPS/EZForex/rates/api/display-settings -> HTTP $([int]$dsRes.StatusCode)"
+    $dsRes = $client.GetAsync("$PortalBase/PPS/eZForex/rates/api/display-settings").GetAwaiter().GetResult()
+    Write-Output "/PPS/eZForex/rates/api/display-settings -> HTTP $([int]$dsRes.StatusCode)"
     if ([int]$dsRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous settings access.' }
 
-    $sessRes = $client.GetAsync("$PortalBase/PPS/EZForex/rates/api/auth/sessions").GetAwaiter().GetResult()
-    Write-Output "/PPS/EZForex/rates/api/auth/sessions -> HTTP $([int]$sessRes.StatusCode)"
+    $sessRes = $client.GetAsync("$PortalBase/PPS/eZForex/rates/api/auth/sessions").GetAwaiter().GetResult()
+    Write-Output "/PPS/eZForex/rates/api/auth/sessions -> HTTP $([int]$sessRes.StatusCode)"
     if ([int]$sessRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous /auth/sessions.' }
 
-    $secRes = $client.GetAsync("$PortalBase/PPS/EZForex/rates/api/admin/security-overview").GetAwaiter().GetResult()
-    Write-Output "/PPS/EZForex/rates/api/admin/security-overview -> HTTP $([int]$secRes.StatusCode)"
+    $secRes = $client.GetAsync("$PortalBase/PPS/eZForex/rates/api/admin/security-overview").GetAwaiter().GetResult()
+    Write-Output "/PPS/eZForex/rates/api/admin/security-overview -> HTTP $([int]$secRes.StatusCode)"
     if ([int]$secRes.StatusCode -notin @(401, 403)) { throw 'Expected HTTP 401 or 403 for anonymous /admin/security-overview.' }
 
-    $permRes = $client.GetAsync("$PortalBase/PPS/EZForex/rates/api/admin/permissions").GetAwaiter().GetResult()
-    Write-Output "/PPS/EZForex/rates/api/admin/permissions -> HTTP $([int]$permRes.StatusCode)"
+    $permRes = $client.GetAsync("$PortalBase/PPS/eZForex/rates/api/admin/permissions").GetAwaiter().GetResult()
+    Write-Output "/PPS/eZForex/rates/api/admin/permissions -> HTTP $([int]$permRes.StatusCode)"
     if ([int]$permRes.StatusCode -ne 401) { throw 'Expected HTTP 401 for anonymous /admin/permissions.' }
 
     foreach ($z in @(1, 2)) {
-        $zr = $client.GetAsync("$PortalBase/PPS/EZForex/rates/api/LiveRates/display/zones/$z").GetAwaiter().GetResult()
+        $zr = $client.GetAsync("$PortalBase/PPS/eZForex/rates/api/LiveRates/display/zones/$z").GetAwaiter().GetResult()
         if ($me.authRequired) {
             if ([int]$zr.StatusCode -ne 401) { throw "Expected HTTP 401 for anonymous zone $z access." }
             Write-Output "Zone $z requires authentication. Verify pricing on a paired screen."
@@ -85,7 +85,7 @@ try {
         }
         $zObj = $zr.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
         $usd = $zObj.rates | Where-Object { $_.symbol -eq 'USD' } | Select-Object -First 1
-        Write-Output "/PPS/EZForex/rates/api/LiveRates/display/zones/$z -> HTTP $([int]$zr.StatusCode) | count=$($zObj.rates.Count) | USD BID=$($usd.bidPkr) ASK=$($usd.askPkr)"
+        Write-Output "/PPS/eZForex/rates/api/LiveRates/display/zones/$z -> HTTP $([int]$zr.StatusCode) | count=$($zObj.rates.Count) | USD BID=$($usd.bidPkr) ASK=$($usd.askPkr)"
         if ([int]$zr.StatusCode -ne 200 -or -not $zObj.success -or $zObj.rates.Count -eq 0) {
             throw "Zone $z live feed check failed."
         }
