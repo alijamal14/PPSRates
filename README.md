@@ -1,6 +1,6 @@
 # PPSRates (`LiveExchangeRates`)
 
-ASP.NET Core (`.NET 11.0`) Web API serving multi-zone FX rates, RBAC authentication, TV device pairing, SQL-backed display layout settings, and immutable audit logging from SQL Server (`DBRatesLiveApi`) to `https://pakistancurrency.com/rates` via Cloudflare Tunnel (`https://live-rates.mk313.com`).
+ASP.NET Core (`.NET 11.0`) Web API serving multi-zone FX rates, RBAC authentication, TV device pairing, SQL-backed display layout settings, and immutable audit logging from SQL Server (`DBRatesLiveApi`) to `https://pakistancurrency.com/PPS/EZForex/rates` (with seamless `301` redirects from `/rates*` and dual-prefix API proxy) via Cloudflare Tunnel (`https://live-rates.mk313.com`).
 
 ## Endpoints (`/api/v1/...`)
 
@@ -57,17 +57,17 @@ Run migrations with `sqlcmd -I`. Without it, procedures are created with `QUOTED
 ```powershell
 dotnet test LiveExchangeRates.Tests\LiveExchangeRates.Tests.csproj   # Unit, RBAC parity, and (localdb)\MSSQLLocalDB SQL integration tests
 .\scripts\deploy-iis.ps1                                              # Test -> self-contained win-x64 publish -> back up live binaries -> IIS swap (preserves appsettings.Production.json) -> verify
-.\scripts\verify-prod.ps1                                            # Read-only health, /rates portal, auth/me, permissions, security-overview, display-settings & zone checks
+.\scripts\verify-prod.ps1                                            # Read-only health, /PPS/EZForex/rates portal & /rates redirects, auth/me, permissions, security-overview, display-settings & zone checks
 ```
 
 Deploy the API before the `pakistancurrency` portal when the portal needs a new API field. New Display Studio choices need a rule in `LiveExchangeRates/Models/Display/DisplayConfiguration.cs`; unknown fields or values reject the whole save. Background styles there (`BackgroundStyles`) must match `BACKDROP_STYLES` in the portal's `src/lib/live-display-config.ts`.
 
 **Rollback:** each deploy first copies the live binaries to `C:\Users\Administrator\api-backups\<timestamp>` on the server and prints the path. To roll back, stop the `LiveExchangeRates` app pool, copy that folder's files over `C:\inetpub\wwwroot\LiveExchangeRates`, start the pool and run `verify-prod.ps1`. This does not undo SQL migrations.
 
-**Health warnings:** `/health` can report `healthy` while `lastError` is set. The zone feeds use `GetLiveRatesByZoneid`; the unzoned `/display` feed uses `GetLiveRates` and returns `503` if that procedure is missing or renamed. Paired TVs (`/rates/tv`) keep working. Legacy `/live-display`, `/display`, `/CRM/tv-display`, and `/CRM/live-display` routes on `pakistancurrency.com` are retired (`410 Gone`). `verify-prod.ps1` prints a warning on `lastError` and asserts `410` on retired display URLs.
+**Health warnings:** `/health` can report `healthy` while `lastError` is set. The zone feeds use `GetLiveRatesByZoneid`; the unzoned `/display` feed uses `GetLiveRates` and returns `503` if that procedure is missing or renamed. Paired TVs (`/PPS/EZForex/rates/tv`) keep working. Legacy `/live-display`, `/display`, `/CRM/tv-display`, and `/CRM/live-display` routes on `pakistancurrency.com` are retired (`410 Gone`). `verify-prod.ps1` prints a warning on `lastError` and asserts `410` on retired display URLs.
 
 ### Rollout Cutover & Safety Flags
-- `LiveDisplay:RequireAuth` starts `false` in `appsettings.Production.json` with automatic fallback deadline `RequireAuthEnforceAfterUtc = 2027-01-15T00:00:00Z`. Once all branch TVs have paired on `https://pakistancurrency.com/rates/tv`, set `"RequireAuth": true` under `LiveDisplay` in `C:\inetpub\wwwroot\LiveExchangeRates\appsettings.Production.json`.
+- `LiveDisplay:RequireAuth` starts `false` in `appsettings.Production.json` with automatic fallback deadline `RequireAuthEnforceAfterUtc = 2027-01-15T00:00:00Z`. Once all branch TVs have paired on `https://pakistancurrency.com/PPS/EZForex/rates/tv`, set `"RequireAuth": true` under `LiveDisplay` in `C:\inetpub\wwwroot\LiveExchangeRates\appsettings.Production.json`.
 - `LiveDisplay:AdminAccessReadOnly` (`false` default) pauses user/role/branch admin mutations (`HTTP 503 ADMIN_WRITE_PAUSED`) across all instances while keeping authorized reads and operational workflows running.
 - `LiveDisplay:AllowPermanentUserDeletion` (`false` default) gates `DELETE /api/v1/admin/users/{id}` and UI delete advertisement until least-privilege SQL verification is complete.
 - `LiveDisplay:RejectLegacyUnversionedAdminWrites` (`true` default) rejects unversioned legacy `/admin/users/{id}/roles` and `/admin/assignments` writes with `428 CLIENT_RELOAD_REQUIRED`.
