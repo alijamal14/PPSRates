@@ -192,7 +192,7 @@ public sealed class DisplaySettingsController : ControllerBase
                 .FirstOrDefault(row => row.ScopeType == scopeType && row.ScopeId == request.ScopeId);
             var beforeObj = System.Text.Json.Nodes.JsonNode.Parse(existingRow?.ConfigJson ?? "{}")!.AsObject();
             var afterObj = System.Text.Json.Nodes.JsonNode.Parse(configJson)!.AsObject();
-            string[] superAdminOnlyKeys = ["showFooterCredit", "footerCreditText", "footerCreditPhone", "ppsSupportPhones", "softwareName", "softwareMaker", "softwareLogoUrl"];
+            string[] superAdminOnlyKeys = ["showFooterCredit", "footerCreditText", "footerCreditPhone", "ppsSupportPhones", "softwareName", "softwareSubtitle", "softwareMaker", "softwareLogoUrl"];
             foreach (var protectedKey in superAdminOnlyKeys)
             {
                 if (!System.Text.Json.Nodes.JsonNode.DeepEquals(beforeObj[protectedKey], afterObj[protectedKey]))
