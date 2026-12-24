@@ -112,6 +112,8 @@ public static class DisplayConfiguration
                 "showZoneName" or "showLocationName" => Boolean(value),
                 "footerCreditText" => Text(value, 80),
                 "footerCreditPhone" => value is JsonValue pv && pv.TryGetValue<string>(out var phone) && phone.Length <= 40,
+                "softwareName" => value is null || (value is JsonValue snv && snv.TryGetValue<string>(out var sn) && sn.Length <= 40),
+                "softwareLogoUrl" => SoftwareLogoUrl(value),
                 "graphDefaultSymbol" => Symbol(value),
                 "symbolOrder" or "graphRotateSymbols" => value is JsonArray symbols &&
                     symbols.All(Symbol) && symbols.Select(s => s!.ToString()).Distinct().Count() == symbols.Count,
@@ -160,4 +162,24 @@ public static class DisplayConfiguration
     private static bool Integer(JsonNode? n, int min, int max) => n is JsonValue v &&
         v.TryGetValue<int>(out var i) && i >= min && i <= max;
     private static bool Boolean(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out _);
+
+    private static bool SoftwareLogoUrl(JsonNode? n)
+    {
+        if (n is null) return true;
+        if (n is not JsonValue v || !v.TryGetValue<string>(out var raw)) return false;
+        var s = raw.Trim();
+        if (s.Length == 0) return true;
+        if (s.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+        {
+            if (s.Length > 65_000) return false;
+            return s.StartsWith("data:image/png;base64,", StringComparison.OrdinalIgnoreCase)
+                || s.StartsWith("data:image/jpeg;base64,", StringComparison.OrdinalIgnoreCase)
+                || s.StartsWith("data:image/webp;base64,", StringComparison.OrdinalIgnoreCase)
+                || s.StartsWith("data:image/svg+xml;base64,", StringComparison.OrdinalIgnoreCase);
+        }
+        if (s.Length > 500) return false;
+        if (s.StartsWith('/') && !s.StartsWith("//", StringComparison.Ordinal)) return true;
+        return Uri.TryCreate(s, UriKind.Absolute, out var uri)
+            && uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+    }
 }

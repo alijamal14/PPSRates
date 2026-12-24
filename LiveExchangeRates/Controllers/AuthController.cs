@@ -194,6 +194,7 @@ public sealed class AuthController : ControllerBase
         var totpEnrollmentRequired = !user.TotpEnabled &&
             (user.Roles.Contains(RoleNames.SuperAdmin) || user.Roles.Contains(RoleNames.Admin));
         var primaryCompany = await TryGetPrimaryCompanyAsync(cancellationToken);
+        var softwareBrand = await TryGetSoftwareBrandAsync(cancellationToken);
         var devicePairingEnabled = primaryCompany?.AllowDevicePairing ?? await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
         var companyInfo = primaryCompany is null ? null : new { name = primaryCompany.Name, logoUrl = primaryCompany.LogoUrl };
 
@@ -202,6 +203,7 @@ public sealed class AuthController : ControllerBase
             ok = true,
             devicePairingEnabled,
             company = companyInfo,
+            software = new { name = softwareBrand.Name, logoUrl = softwareBrand.LogoUrl },
             csrfToken,
             passwordChangeRequired = user.PasswordChangeRequired,
             totpEnabled = user.TotpEnabled,
@@ -279,13 +281,43 @@ public sealed class AuthController : ControllerBase
         }
     }
 
+    private async Task<(string Name, string? LogoUrl)> TryGetSoftwareBrandAsync(CancellationToken cancellationToken)
+    {
+        const string defaultName = "eZForex";
+        try
+        {
+            var settings = await _authRepo.GetEffectiveDisplaySettingsAsync(null, null, cancellationToken);
+            if (settings is null || string.IsNullOrWhiteSpace(settings.ConfigJson))
+            {
+                return (defaultName, null);
+            }
+
+            if (System.Text.Json.Nodes.JsonNode.Parse(settings.ConfigJson) is not System.Text.Json.Nodes.JsonObject obj)
+            {
+                return (defaultName, null);
+            }
+
+            var rawName = obj["softwareName"]?.GetValue<string>()?.Trim();
+            var rawLogo = obj["softwareLogoUrl"]?.GetValue<string>()?.Trim();
+            var name = !string.IsNullOrWhiteSpace(rawName) ? rawName : defaultName;
+            var logo = !string.IsNullOrWhiteSpace(rawLogo) ? rawLogo : null;
+            return (name, logo);
+        }
+        catch
+        {
+            return (defaultName, null);
+        }
+    }
+
     [HttpGet("me")]
     public async Task<IActionResult> GetMe(CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "private, no-store";
         var primaryCompany = await TryGetPrimaryCompanyAsync(cancellationToken);
+        var softwareBrand = await TryGetSoftwareBrandAsync(cancellationToken);
         var devicePairingEnabled = primaryCompany?.AllowDevicePairing ?? await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
         var companyInfo = primaryCompany is null ? null : new { name = primaryCompany.Name, logoUrl = primaryCompany.LogoUrl };
+        var softwareInfo = new { name = softwareBrand.Name, logoUrl = softwareBrand.LogoUrl };
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null)
         {
@@ -295,7 +327,8 @@ public sealed class AuthController : ControllerBase
                 error = "Not authenticated.",
                 authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
                 devicePairingEnabled,
-                company = companyInfo
+                company = companyInfo,
+                software = softwareInfo
             });
         }
 
@@ -308,6 +341,7 @@ public sealed class AuthController : ControllerBase
             authRequired = _options.IsAuthRequired(_timeProvider.GetUtcNow().UtcDateTime),
             devicePairingEnabled,
             company = companyInfo,
+            software = softwareInfo,
             csrfToken = principal.CsrfToken,
             passwordChangeRequired = !principal.IsDevice && principal.PasswordChangeRequired,
             totpEnabled = principal.TotpEnabled,
@@ -355,7 +389,9 @@ public sealed class AuthController : ControllerBase
         var protectedSecret = _totpService.ProtectSecret(secret);
         await _authRepo.SavePendingTotpSecretAsync(principal.LoginGuid.Value, protectedSecret, cancellationToken);
 
-        var otpAuthUri = TotpService.BuildOtpAuthUri("PCE Live Rates", principal.Username ?? "user", secret);
+        var softwareBrand = await TryGetSoftwareBrandAsync(cancellationToken);
+        var issuer = $"{softwareBrand.Name} (PCE)";
+        var otpAuthUri = TotpService.BuildOtpAuthUri(issuer, principal.Username ?? "user", secret);
         return Ok(new { ok = true, secret, otpAuthUri });
     }
 

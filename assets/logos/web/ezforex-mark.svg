@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" preserveAspectRatio="xMidYMid meet" role="img" aria-label="eZForex">
+  <defs>
+    <linearGradient id="ezf-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a66f20"/>
+      <stop offset="48%" stop-color="#f7de7c"/>
+      <stop offset="100%" stop-color="#b87c24"/>
+    </linearGradient>
+    <linearGradient id="ezf-gold-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c98e32"/>
+      <stop offset="50%" stop-color="#fff0a6"/>
+      <stop offset="100%" stop-color="#a66f20"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(1.28 1.28) scale(0.92)">
+    <polygon fill="url(#ezf-gold-top)" points="16,19.586 23.496,6.632 8.504,6.632"/>
+    <polygon fill="url(#ezf-gold)" points="7.496,12.414 0,25.368 14.992,25.368"/>
+    <polygon fill="url(#ezf-gold)" points="24.504,12.414 17.008,25.368 32,25.368"/>
+  </g>
+</svg>
