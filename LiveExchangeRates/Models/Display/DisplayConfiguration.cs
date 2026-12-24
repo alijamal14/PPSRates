@@ -113,6 +113,7 @@ public static class DisplayConfiguration
                 "footerCreditText" => Text(value, 80),
                 "footerCreditPhone" => value is JsonValue pv && pv.TryGetValue<string>(out var phone) && phone.Length <= 40,
                 "softwareName" => value is null || (value is JsonValue snv && snv.TryGetValue<string>(out var sn) && sn.Length <= 40),
+                "softwareMaker" => value is null || (value is JsonValue smv && smv.TryGetValue<string>(out var sm) && sm.Length <= 24),
                 "softwareLogoUrl" => SoftwareLogoUrl(value),
                 "graphDefaultSymbol" => Symbol(value),
                 "symbolOrder" or "graphRotateSymbols" => value is JsonArray symbols &&

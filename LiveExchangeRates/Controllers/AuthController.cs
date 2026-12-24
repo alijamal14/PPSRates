@@ -203,7 +203,7 @@ public sealed class AuthController : ControllerBase
             ok = true,
             devicePairingEnabled,
             company = companyInfo,
-            software = new { name = softwareBrand.Name, logoUrl = softwareBrand.LogoUrl },
+            software = new { name = softwareBrand.Name, maker = softwareBrand.Maker, creditText = softwareBrand.CreditText, logoUrl = softwareBrand.LogoUrl },
             csrfToken,
             passwordChangeRequired = user.PasswordChangeRequired,
             totpEnabled = user.TotpEnabled,
@@ -281,31 +281,37 @@ public sealed class AuthController : ControllerBase
         }
     }
 
-    private async Task<(string Name, string? LogoUrl)> TryGetSoftwareBrandAsync(CancellationToken cancellationToken)
+    private async Task<(string Name, string Maker, string CreditText, string? LogoUrl)> TryGetSoftwareBrandAsync(CancellationToken cancellationToken)
     {
         const string defaultName = "eZForex";
+        const string defaultMaker = "PPS";
+        const string defaultCredit = "Powered by Professional's Pak Soft";
         try
         {
             var settings = await _authRepo.GetEffectiveDisplaySettingsAsync(null, null, cancellationToken);
             if (settings is null || string.IsNullOrWhiteSpace(settings.ConfigJson))
             {
-                return (defaultName, null);
+                return (defaultName, defaultMaker, defaultCredit, null);
             }
 
             if (System.Text.Json.Nodes.JsonNode.Parse(settings.ConfigJson) is not System.Text.Json.Nodes.JsonObject obj)
             {
-                return (defaultName, null);
+                return (defaultName, defaultMaker, defaultCredit, null);
             }
 
             var rawName = obj["softwareName"]?.GetValue<string>()?.Trim();
+            var rawMaker = obj["softwareMaker"]?.GetValue<string>()?.Trim();
+            var rawCredit = obj["footerCreditText"]?.GetValue<string>()?.Trim();
             var rawLogo = obj["softwareLogoUrl"]?.GetValue<string>()?.Trim();
             var name = !string.IsNullOrWhiteSpace(rawName) ? rawName : defaultName;
+            var maker = !string.IsNullOrWhiteSpace(rawMaker) ? rawMaker : defaultMaker;
+            var credit = !string.IsNullOrWhiteSpace(rawCredit) ? rawCredit : defaultCredit;
             var logo = !string.IsNullOrWhiteSpace(rawLogo) ? rawLogo : null;
-            return (name, logo);
+            return (name, maker, credit, logo);
         }
         catch
         {
-            return (defaultName, null);
+            return (defaultName, defaultMaker, defaultCredit, null);
         }
     }
 
@@ -317,7 +323,7 @@ public sealed class AuthController : ControllerBase
         var softwareBrand = await TryGetSoftwareBrandAsync(cancellationToken);
         var devicePairingEnabled = primaryCompany?.AllowDevicePairing ?? await _authRepo.IsDevicePairingEnabledAsync(cancellationToken);
         var companyInfo = primaryCompany is null ? null : new { name = primaryCompany.Name, logoUrl = primaryCompany.LogoUrl };
-        var softwareInfo = new { name = softwareBrand.Name, logoUrl = softwareBrand.LogoUrl };
+        var softwareInfo = new { name = softwareBrand.Name, maker = softwareBrand.Maker, creditText = softwareBrand.CreditText, logoUrl = softwareBrand.LogoUrl };
         var principal = AuthCookieHelper.GetPrincipal(HttpContext);
         if (principal is null)
         {
